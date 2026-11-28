@@ -19,6 +19,7 @@ les voix neurales de Windows 11 ou Kokoro.
 | **Catalogue de voix** | ~350 voix (19 françaises) : voix neurales Windows 11, Kokoro, Edge TTS, et SAPI5 en secours. Choix depuis la Console. |
 | **Veille « OK Jarvis »** | Un daemon écoute en permanence. « OK Jarvis » ouvre la dictée, un second « OK Jarvis » envoie la commande à l'agent, qui répond à voix haute. |
 | **Démarrage automatique** | L'application et la veille vocale démarrent à l'ouverture de session Windows. |
+| **Raccourcis de Bureau** | **Jarvis** (logo) démarre tout, **Arrêter Jarvis** (bouton rouge) coupe tout — veille vocale, API, interface et moteur Ollama — et désactive le démarrage automatique. |
 
 ---
 
@@ -380,6 +381,45 @@ vocale s'active, et vous n'avez rien à lancer.
 
 Vous pouvez aussi déposer un raccourci **Jarvis** sur le Bureau : un
 double-clic ouvre l'application et le navigateur.
+
+### 7.3 Les deux raccourcis du Bureau
+
+`scripts/install-shortcuts.ps1` crée (ou recrée) les raccourcis :
+
+| Raccourci | Icône | Ce qu'il fait |
+|---|---|---|
+| **Jarvis** (Bureau) | le logo du projet | démarre tout : Ollama, l'API, l'interface, la veille vocale |
+| **Arrêter Jarvis** (Bureau) | un bouton rouge d'arrêt | **arrête tout** et désactive le démarrage automatique |
+
+```powershell
+.\scripts\install-shortcuts.ps1              # Bureau + démarrage automatique
+.\scripts\install-shortcuts.ps1 -NoAutostart # Bureau seulement
+```
+
+### 7.4 Arrêter tout, pour de bon
+
+`stop-jarvis.ps1` coupe la veille vocale, l'API, l'interface et le moteur
+Ollama, puis vérifie que les ports 8000, 5173 et 11434 sont libérés.
+
+```powershell
+.\stop-jarvis.ps1                    # arrête tout, le redémarrage auto reste
+.\stop-jarvis.ps1 -DisableAutostart  # arrête tout ET désactive le démarrage auto
+.\stop-jarvis.ps1 -Silent            # sans « Appuyez sur Entrée » à la fin
+```
+
+Avec `-DisableAutostart`, les raccourcis de démarrage sont déplacés vers
+`%USERPROFILE%\.openjarvis\autostart-disabled\` : au prochain allumage du PC,
+ni Jarvis ni Ollama ne se lancent.
+
+Pour tout réactiver d'un coup :
+
+```powershell
+.\start-jarvis.ps1 -EnableAutostart   # remet les raccourcis et démarre
+```
+
+> Le raccourci **Arrêter Jarvis** du Bureau utilise `-DisableAutostart` :
+> c'est bien l'arrêt « une fois pour toutes ». Relancez ensuite
+> `.\start-jarvis.ps1 -EnableAutostart` pour tout remettre.
 
 ### Ce que le démarrage automatique a obtenu
 

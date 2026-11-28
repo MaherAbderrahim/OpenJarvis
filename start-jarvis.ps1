@@ -7,15 +7,36 @@
 #                 arriere-plan.
 #   -NoWake       Ne lance pas la veille vocale "OK Jarvis".
 #   -NoBrowser    N'ouvre pas le navigateur.
+#   -EnableAutostart  Remet le demarrage automatique en place (apres un
+#                      arret definitif : stop-jarvis.ps1 -DisableAutostart).
 
 param(
     [switch]$Startup,
     [switch]$NoWake,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$EnableAutostart
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+# Le demarrage automatique a pu etre desactive par stop-jarvis.ps1 :
+# on remet les raccourcis laisses de cote.
+if ($EnableAutostart) {
+    $startupFolder = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+    $parked = Join-Path $env:USERPROFILE '.openjarvis\autostart-disabled'
+    New-Item -ItemType Directory -Path $startupFolder -Force | Out-Null
+    if (Test-Path $parked) {
+        Get-ChildItem -Path $parked -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {
+            Move-Item -Path $_.FullName -Destination (Join-Path $startupFolder $_.Name) -Force
+        }
+    }
+    $shortcutScript = Join-Path $Root 'scripts\install-shortcuts.ps1'
+    if (Test-Path $shortcutScript) {
+        & $shortcutScript | Out-Null
+    }
+    Write-Host 'Demarrage automatique reactive.' -ForegroundColor Green
+}
 
 # uv est installe par winget mais n'est pas toujours dans le PATH de la session.
 $UvDir = 'C:\Users\maher\AppData\Local\Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe'
