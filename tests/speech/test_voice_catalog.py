@@ -59,6 +59,9 @@ def test_language_display():
     assert language_display("fr-CA")[1] == "Français (Canada)"
     assert language_display("") == ("", "Unknown")
     assert language_display("040c")[0] == "fr-FR"
+    # SAPI reports the LCID in hex without the leading zero.
+    assert language_display("40C")[0] == "fr-FR"
+    assert language_display("409")[0] == "en-US"
 
 
 def test_normalize_gender_handles_localized_words():

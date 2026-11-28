@@ -185,6 +185,13 @@ curl http://127.0.0.1:8000/v1/speech/tts/voices
 jarvis wake
 ```
 
+> ⚠️ Si vous comptez ensuite relancer `jarvis gui`, préférez
+> `python -m openjarvis.cli wake` : `jarvis gui` démarre l'API avec `uv run`,
+> qui réinstalle les scripts de console du venv. Un daemon lancé depuis
+> `jarvis.exe` tient ce fichier ouvert et l'installation échoue
+> (`os error 32`), l'API ne démarre alors pas. C'est aussi pourquoi
+> `start-jarvis.ps1` lance le daemon via le module Python.
+
 Le daemon affiche :
 
 ```
@@ -334,6 +341,13 @@ Si `kokoro` est absent : `uv sync --extra voice`.
 ```powershell
 $env:PATH = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe;$env:PATH"
 ```
+
+### « failed to remove file …\Scripts\jarvis.exe »
+
+`jarvis gui` démarre l'API avec `uv run`, qui réinstalle les scripts de console
+du venv. Si un daemon de veille lancé depuis `jarvis.exe` tient encore ce
+fichier, l'installation échoue et l'API ne démarre pas. Arrêtez le daemon et
+relancez, ou lancez-le avec `python -m openjarvis.cli wake`.
 
 ---
 

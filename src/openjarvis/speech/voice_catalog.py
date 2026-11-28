@@ -156,6 +156,13 @@ def language_display(raw: str) -> Tuple[str, str]:
     if not text:
         return "", "Unknown"
     key = text.replace("_", "-").lower()
+    # SAPI reports the language as an LCID in hex, without the leading zero
+    # ("40C" for French); the table is keyed on the four-digit form.
+    if len(key) == 3 and all(c in "0123456789abcdef" for c in key):
+        padded = "0" + key
+        if padded in _LCID_LOCALES:
+            key = _LCID_LOCALES[padded]
+            return key, _LANGUAGE_NAMES.get(key.lower(), key)
     if key in _LCID_LOCALES:
         key = _LCID_LOCALES[key]
         return key, _LANGUAGE_NAMES.get(key.lower(), key)

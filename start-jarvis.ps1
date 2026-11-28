@@ -64,9 +64,15 @@ Start-Process -FilePath $jarvis -ArgumentList $guiArgs -WorkingDirectory $Root
 # 3. Veille vocale "OK Jarvis" : ecoute en permanence, lance l'agent sur la
 #    commande dictée et repond a voix haute. Un second "OK Jarvis" clot la
 #    commande ; au-dela de 5 minutes de silence elle est abandonnee.
+#
+# Le daemon est lance via "python -m openjarvis.cli" et NON via jarvis.exe :
+# "jarvis gui" demarre l'API avec "uv run", qui reinstalle les scripts de
+# console du venv. Si le daemon tenait jarvis.exe ouvert, cette reinstallation
+# echoue (os error 32) et l'API ne demarre pas.
 if (-not $NoWake) {
-    Start-Process -FilePath $jarvis `
-        -ArgumentList 'wake' `
+    $python = Join-Path $Root '.venv\Scripts\python.exe'
+    Start-Process -FilePath $python `
+        -ArgumentList '-m', 'openjarvis.cli', 'wake' `
         -WorkingDirectory $Root `
         -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $env:TEMP 'jarvis-wake-out.log') `
