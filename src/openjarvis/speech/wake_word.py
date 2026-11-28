@@ -80,6 +80,35 @@ _WAKE_PREFIXES = frozenset(
     {"ok", "okay", "hey", "yo", "salut", "bonjour", "euh", "hum"}
 )
 
+# Words that make the wake word part of the sentence rather than its end:
+# « envoie un mail à Jarvis » talks about Jarvis, it does not close anything.
+_TRAILING_BLOCKERS = frozenset(
+    {
+        "a",
+        "au",
+        "aux",
+        "de",
+        "du",
+        "des",
+        "le",
+        "la",
+        "les",
+        "pour",
+        "avec",
+        "sans",
+        "chez",
+        "vers",
+        "sur",
+        "en",
+        "par",
+        "contre",
+        "entre",
+        "pres",
+        "depuis",
+        "jusqu",
+    }
+)
+
 # Accented characters are folded to their ASCII counterpart. The text is
 # lower-cased first, so only the lowercase set is needed here.
 _ACCENTS = str.maketrans(
@@ -157,6 +186,59 @@ def _matches_wake_token(token: str, wake_token: str) -> bool:
     return SequenceMatcher(None, token, wake_token).ratio() >= 0.7
 
 
+def _covers_tail(fragment: str, candidate: str) -> bool:
+    """Whether *fragment* closes the wake word.
+
+    The model often splits a name phonetically and adds a vowel: "mongol"
+    comes back as "mon gole", where "gole" is the tail "gol" plus one
+    sound.
+    """
+    if candidate.endswith(fragment):
+        return True
+    return len(fragment) >= 2 and candidate.endswith(fragment[:-1])
+
+
+def _matches_wake_chunk(words: List[str], candidate: str) -> bool:
+    """Whether a group of words is the wake word.
+
+    A small model sometimes cuts a name in two — "mongol" comes back as
+    "mon gole" — so the words are also tried glued together. The group has
+    to *cover* the wake word: the first part opens it, the last one closes
+    it. Otherwise "a" + "jarvis" would look like a wake phrase.
+    """
+    if not words or not candidate:
+        return False
+    chunk = "".join(words)
+    if len(words) == 1:
+        return _matches_wake_token(chunk, candidate)
+    if abs(len(chunk) - len(candidate)) > 1:
+        return False
+    if not candidate.startswith(words[0]):
+        return False
+    if not _covers_tail(words[-1], candidate):
+        return False
+    if len(words) > 2 and any(part not in candidate for part in words[1:-1]):
+        return False
+    from difflib import SequenceMatcher
+
+    return SequenceMatcher(None, chunk, candidate).ratio() >= 0.85
+
+
+def _wake_match_size(words: List[str], index: int, candidates: List[str]) -> int:
+    """How many words ending at *index* form a wake word (0 when none).
+
+    The longest group wins: "mongol" split in two is caught before the
+    single word "gole" is even tried.
+    """
+    for size in (3, 2, 1):
+        if index - size + 1 < 0:
+            continue
+        group = words[index - size + 1 : index + 1]
+        if any(_matches_wake_chunk(group, candidate) for candidate in candidates):
+            return size
+    return 0
+
+
 def strip_fillers(tokens: List[str]) -> List[str]:
     """Remove filler words from a token list."""
     return [token for token in tokens if not _is_fillerish(token)]
@@ -186,24 +268,18 @@ def is_wake_phrase(text: str, wake_token: str | Iterable[str] = "jarvis") -> boo
     short prefix (« OK Jarvis »). A long sentence that merely mentions
     Jarvis mid-way does not trigger it.
     """
+    candidates = wake_tokens(wake_token)
     tokens = joined_speech(text)
-    for word in wake_tokens(wake_token):
-        if word in tokens:
-            index = tokens.index(word)
-        else:
-            index = next(
-                (
-                    i
-                    for i, token in enumerate(tokens)
-                    if _matches_wake_token(token, word)
-                ),
-                None,
-            )
-            if index is None:
-                continue
-        if index == 0:
+    if not tokens or not candidates:
+        return False
+    for index in range(len(tokens)):
+        size = _wake_match_size(tokens, index, candidates)
+        if not size:
+            continue
+        start = index - size + 1
+        if start == 0:
             return True
-        if tokens[index - 1] in _WAKE_PREFIXES:
+        if tokens[start - 1] in _WAKE_PREFIXES:
             return True
         # "… Jarvis" as the whole utterance is a wake phrase too.
         if len(tokens) <= 4:
@@ -213,10 +289,102 @@ def is_wake_phrase(text: str, wake_token: str | Iterable[str] = "jarvis") -> boo
 
 def is_stop_phrase(text: str, wake_token: str | Iterable[str] = "jarvis") -> bool:
     """Whether *text* is *only* a wake phrase — the command terminator."""
+    candidates = wake_tokens(wake_token)
     tokens = strip_fillers(joined_speech(text))
-    if len(tokens) != 1:
+    if not tokens or not candidates:
         return False
-    return any(_matches_wake_token(tokens[0], word) for word in wake_tokens(wake_token))
+    # The wake word may come back cut in two: "Ok mon gole".
+    return any(_matches_wake_chunk(tokens, candidate) for candidate in candidates)
+
+
+def _word_positions(text: str) -> List[Tuple[str, int, int]]:
+    """Return the (word, start, end) triplets of *text*, accents folded."""
+    positions: List[Tuple[str, int, int]] = []
+    for match in re.finditer(r"[^\W_]+", text or "", re.UNICODE):
+        word = match.group(0).lower().translate(_ACCENTS)
+        positions.append((word, match.start(), match.end()))
+    return positions
+
+
+def split_trailing_wake(
+    text: str,
+    wake_token: str | Iterable[str] = "jarvis",
+) -> Tuple[str, str]:
+    """Split a wake phrase that closes an utterance.
+
+    People rarely pause between their command and the wake word that ends
+    it, so both often land in the same utterance. The wake phrase is then
+    at the very end of it, and the command is what comes before.
+
+    Returns ``(command, wake phrase)``; the wake phrase is empty when the
+    utterance does not end with one.
+    """
+    words = wake_tokens(wake_token)
+    if not words or not text:
+        return text, ""
+
+    positions = _word_positions(text)
+    if not positions:
+        return text, ""
+    tokens = [word for word, _, _ in positions]
+
+    # The closing wake word is the last meaningful word of the utterance.
+    index = None
+    size = 0
+    for position in range(len(positions) - 1, -1, -1):
+        word = positions[position][0]
+        if _is_fillerish(word):
+            continue
+        size = _wake_match_size(tokens, position, words)
+        if size:
+            index = position
+        break
+
+    if index is None:
+        return text, ""
+
+    start = positions[index - size + 1][1]
+    before = index - size
+
+    # « OK mongol » — the prefix belongs to the wake phrase, not to the command.
+    prefix = before >= 0 and positions[before][0] in _WAKE_PREFIXES
+    if prefix:
+        start = positions[before][1]
+    elif before >= 0 and positions[before][0] in _TRAILING_BLOCKERS:
+        # « un mail à Jarvis » — the wake word belongs to the sentence.
+        return text, ""
+
+    command = text[:start].strip()
+    closing = text[start:].strip()
+    return command, closing
+
+
+def strip_leading_wake(
+    text: str,
+    wake_token: str | Iterable[str] = "jarvis",
+) -> str:
+    """Remove a wake phrase that opens an utterance.
+
+    « OK mongol, envoie un mail » leaves « envoie un mail » behind.
+    """
+    words = wake_tokens(wake_token)
+    if not words or not text:
+        return text
+
+    positions = _word_positions(text)
+    if not positions:
+        return text
+    tokens = [word for word, _, _ in positions]
+
+    for index in range(min(3, len(positions))):
+        size = _wake_match_size(tokens, index, words)
+        if not size:
+            continue
+        start = index - size + 1
+        if start > 0 and tokens[start - 1] not in _WAKE_PREFIXES:
+            continue
+        return text[positions[index][2] :].lstrip(" ,.:;!?-")
+    return text
 
 
 def _rms(data: bytes) -> float:
@@ -887,13 +1055,28 @@ class WakeWordDaemon:
             if self._player.is_echo(text):
                 # The assistant hearing its own voice through the speakers.
                 return
-            if is_wake_phrase(text, self.config.tokens):
-                # Interrupting: the answer being spoken stops right away.
-                self._player.cancel()
-                self._state = WakeState.LISTENING
-                self._command = []
-                self._last_voice_activity = time.monotonic()
-                self._emit(WakeEvent("wake", text=text))
+            spoken, closing = split_trailing_wake(text, self.config.tokens)
+            if not closing and not is_wake_phrase(text, self.config.tokens):
+                return
+            # Interrupting: the answer being spoken stops right away.
+            self._player.cancel()
+            self._state = WakeState.LISTENING
+            self._command = []
+            self._last_voice_activity = time.monotonic()
+            self._emit(WakeEvent("wake", text=text))
+            if closing and spoken.strip():
+                # The command and the wake word came in the same breath:
+                # « … mon dernier mail ? OK mongol » is a complete request.
+                self._state = WakeState.IDLE
+                command = spoken.strip()
+                self._emit(WakeEvent("command", text=command))
+                self._execute(command)
+                return
+            rest = strip_leading_wake(text, self.config.tokens)
+            if rest.strip():
+                # The command came with the wake word: keep listening.
+                self._command.append(rest.strip())
+            else:
                 self._speak("Je vous écoute.")
             return
 
@@ -909,7 +1092,23 @@ class WakeWordDaemon:
                     self._speak("Je n'ai rien entendu.")
                 return
 
-            self._command.append(text)
+            # The wake word that closes the command often ends the very
+            # same utterance, without a pause in between.
+            spoken, closing = split_trailing_wake(text, self.config.tokens)
+            if closing:
+                command = " ".join([*self._command, spoken]).strip()
+                self._command = []
+                self._state = WakeState.IDLE
+                self._emit(WakeEvent("command", text=command))
+                if command:
+                    self._execute(command)
+                else:
+                    self._speak("Je n'ai rien entendu.")
+                return
+
+            spoken = strip_leading_wake(text, self.config.tokens)
+            if spoken:
+                self._command.append(spoken)
             self._last_voice_activity = time.monotonic()
 
     def _check_timeout(self) -> None:

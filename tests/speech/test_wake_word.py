@@ -22,7 +22,9 @@ from openjarvis.speech.wake_word import (
     normalize_frames,
     normalize_speech,
     pcm_amplitude,
+    split_trailing_wake,
     strip_fillers,
+    strip_leading_wake,
 )
 
 
@@ -140,6 +142,151 @@ def test_the_daemon_wakes_on_the_second_phrase():
     daemon._handle_text("OK mongol")
     assert daemon.state is WakeState.LISTENING
     assert daemon.events[0].kind == "wake"
+
+
+# --- the wake word that closes the command ---------------------------------
+
+
+def test_a_trailing_wake_word_is_split_from_the_command():
+    """People rarely pause before the wake word that ends their command."""
+    command, closing = split_trailing_wake(
+        "Est-ce que tu peux me dire de qui est mon dernier mail ? Ok mongol",
+        ["jarvis", "mongol"],
+    )
+    assert closing.lower() == "ok mongol"
+    assert command.endswith("dernier mail ?")
+
+
+def test_an_utterance_without_a_wake_word_is_kept_whole():
+    command, closing = split_trailing_wake(
+        "envoie un mail à moi-même", ["jarvis", "mongol"]
+    )
+    assert closing == ""
+    assert command == "envoie un mail à moi-même"
+
+
+def test_the_daemon_closes_the_command_on_a_trailing_wake_word():
+    calls = []
+
+    class _Runner(_FakeDaemon):
+        def _execute(self, command):
+            calls.append(command)
+            self._state = WakeState.IDLE
+
+    daemon = _Runner(wake_token="jarvis", wake_words=["mongol"])
+    daemon._handle_text("OK mongol")
+    daemon._handle_text("quel temps fait-il ? OK mongol")
+
+    assert calls == ["quel temps fait-il ?"]
+    assert daemon.state is WakeState.IDLE
+
+
+def test_a_wake_word_that_is_a_name_does_not_close_the_command():
+    """« un mail à Jarvis » talks about Jarvis, it does not end anything."""
+    command, closing = split_trailing_wake("envoie un mail à Jarvis", ["jarvis"])
+    assert closing == ""
+    assert command == "envoie un mail à Jarvis"
+
+
+def test_the_leading_wake_phrase_is_removed_from_the_command():
+    assert (
+        strip_leading_wake("OK mongol, envoie un mail", ["jarvis", "mongol"])
+        == "envoie un mail"
+    )
+    assert (
+        strip_leading_wake("envoie un mail", ["jarvis", "mongol"]) == "envoie un mail"
+    )
+
+
+def test_the_daemon_does_not_keep_the_wake_phrase_in_the_command():
+    calls = []
+
+    class _Runner(_FakeDaemon):
+        def _execute(self, command):
+            calls.append(command)
+            self._state = WakeState.IDLE
+
+    daemon = _Runner(wake_token="jarvis", wake_words=["mongol"])
+    daemon._handle_text("OK mongol")
+    daemon._handle_text("OK mongol, envoie un mail à moi-même")
+
+    assert daemon._command == ["envoie un mail à moi-même"]
+
+    daemon._handle_text("OK mongol")
+    assert calls == ["envoie un mail à moi-même"]
+
+
+def test_a_command_closed_by_the_wake_word_runs_right_away():
+    """The daemon is idle and hears the command and the wake word at once.
+
+    This is what the microphone actually returns when the user speaks
+    without a pause: « … mon dernier mail ? OK mongol ».
+    """
+    calls = []
+
+    class _Runner(_FakeDaemon):
+        def _execute(self, command):
+            calls.append(command)
+            self._state = WakeState.IDLE
+
+    daemon = _Runner(wake_token="jarvis", wake_words=["mongol"])
+    daemon._handle_text(
+        "Est-ce que tu peux me dire de qui est mon dernier mail ? Ok mongol"
+    )
+
+    assert calls == ["Est-ce que tu peux me dire de qui est mon dernier mail ?"]
+    assert daemon.state is WakeState.IDLE
+
+
+def test_the_wake_word_alone_still_only_wakes_the_daemon():
+    calls = []
+
+    class _Runner(_FakeDaemon):
+        def _execute(self, command):
+            calls.append(command)
+            self._state = WakeState.IDLE
+
+    daemon = _Runner(wake_token="jarvis", wake_words=["mongol"])
+    daemon._handle_text("OK mongol")
+
+    assert calls == []
+    assert daemon.state is WakeState.LISTENING
+
+
+# --- a wake word the model cuts in two --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ok mon gole",
+        "Ok mongolo",
+        "OK mongol",
+        "Ok mongol.",
+    ],
+)
+def test_a_wake_word_split_in_two_is_still_a_wake_word(text):
+    """The model sometimes cuts a name: « mongol » comes back as « mon gole »."""
+    words = ["jarvis", "mongol"]
+    assert is_wake_phrase(text, words)
+    assert is_stop_phrase(text, words)
+
+
+def test_a_split_wake_word_still_closes_the_command():
+    command, closing = split_trailing_wake(
+        "quel temps fait-il ? Ok mon gole.", ["jarvis", "mongol"]
+    )
+    assert command == "quel temps fait-il ?"
+    assert closing.lower().startswith("ok mon gole")
+
+
+def test_a_word_that_merely_ends_with_the_wake_word_is_not_one():
+    """« un mail à Jarvis » talks about Jarvis, it does not end anything."""
+    words = ["jarvis", "mongol"]
+    assert not is_wake_phrase("envoie un mail à jarvis", words)
+    command, closing = split_trailing_wake("envoie un mail à jarvis", words)
+    assert closing == ""
+    assert command == "envoie un mail à jarvis"
 
 
 # --- the playback buffer ----------------------------------------------------

@@ -291,6 +291,24 @@ Chaque mot de la liste réveille le daemon **et** clôt la dictée en
 cours. Le premier mot reste celui de `--wake-word` (`jarvis` par
 défaut).
 
+### 6.4 bis Parler d'un seul souffle
+
+On ne fait pas de pause avant de dire « OK mongol » : la phrase de
+réveil arrive souvent **à la fin** de ce que vous avez dit. Le daemon
+sépare alors les deux :
+
+| Vous dites | Ce qui se passe |
+|---|---|
+| « OK mongol » | Le daemon se réveille et attend votre demande. |
+| « Quel temps fait-il ? OK mongol » | La demande part **immédiatement**, la phrase de réveil est retirée de la commande. |
+| « OK mongol, quel temps fait-il ? » | Le daemon se réveille, garde la demande, et attend la phrase de réveil qui l'enverra. |
+
+Autrement dit : un mot de réveil **en tête** ouvre l'écoute, un mot de
+réveil **en fin de phrase** envoie la commande.
+
+Un nom qui ressemble au mot de veille ne déclenche rien : « envoie un
+mail **à** Jarvis » est traité comme une demande normale.
+
 ### 6.5 Options
 
 | Option | Défaut | Rôle |
