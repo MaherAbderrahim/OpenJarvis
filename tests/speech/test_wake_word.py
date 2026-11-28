@@ -14,6 +14,7 @@ from openjarvis.speech.wake_word import (
     WakeConfig,
     WakeState,
     WakeWordDaemon,
+    fill_output,
     frames_to_wav,
     is_stop_phrase,
     is_wake_phrase,
@@ -108,6 +109,66 @@ def test_normalize_keeps_french_elisions_together():
     assert is_wake_phrase("Ok, j'arvie")
     assert is_wake_phrase("OK Jervis")
     assert is_wake_phrase("ok charvis")
+
+
+# --- several wake words -----------------------------------------------------
+
+
+def test_several_wake_words_are_accepted():
+    """« OK Jarvis » and « OK mongol » both wake the daemon."""
+    words = ["jarvis", "mongol"]
+    assert is_wake_phrase("OK Jarvis", words)
+    assert is_wake_phrase("ok mongol", words)
+    assert is_wake_phrase("mongol", words)
+    assert not is_wake_phrase("bonjour", words)
+
+
+def test_the_stop_phrase_accepts_every_wake_word():
+    words = ["jarvis", "mongol"]
+    assert is_stop_phrase("OK Jarvis", words)
+    assert is_stop_phrase("ok mongol", words)
+    assert not is_stop_phrase("mongo et jarvis", words)
+
+
+def test_the_daemon_config_lists_every_wake_word():
+    config = WakeConfig(wake_token="jarvis", wake_words=["mongol"])
+    assert config.tokens == ["jarvis", "mongol"]
+
+
+def test_the_daemon_wakes_on_the_second_phrase():
+    daemon = _FakeDaemon(wake_token="jarvis", wake_words=["mongol"])
+    daemon._handle_text("OK mongol")
+    assert daemon.state is WakeState.LISTENING
+    assert daemon.events[0].kind == "wake"
+
+
+# --- the playback buffer ----------------------------------------------------
+
+
+def test_the_playback_buffer_fills_a_mono_callback():
+    """The sound card hands over a (channels, frames) buffer.
+
+    Writing the samples as if the buffer were flat raised a
+    ``could not broadcast input array`` error, and the answer was never
+    played.
+    """
+    import numpy as np
+
+    data = np.arange(1000, dtype="float32") / 1000
+    position = {"offset": 0}
+    outdata = np.zeros((1, 624), dtype="float32")
+
+    assert fill_output(outdata, data, position, 624) is True
+    assert outdata.shape == (1, 624)
+    assert outdata[0, 0] == pytest.approx(0.0)
+    assert outdata[0, 100] == pytest.approx(0.1)
+
+    # The last chunk is shorter than the buffer: the rest must be silence.
+    outdata = np.zeros((1, 624), dtype="float32")
+    assert fill_output(outdata, data, position, 624) is False
+    assert outdata[0, 0] == pytest.approx(624 / 1000)
+    assert outdata[0, 375] == pytest.approx(0.999)
+    assert outdata[0, 400] == 0.0
 
 
 def test_strip_fillers():

@@ -26,10 +26,16 @@ LONG_ANSWER = (
 def main() -> int:
     daemon = WakeWordDaemon(WakeConfig(speak=True, execute=False))
     daemon._speak(LONG_ANSWER)
-    time.sleep(2.0)
 
-    if not daemon._player.spoken_text:
-        print("FAIL: the daemon is not speaking")
+    # Wait for the playback to actually start: the synthesis itself cannot
+    # be interrupted, so cancelling before it ends proves nothing.
+    deadline = time.monotonic() + 30
+    while daemon._player._stream is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.5)
+
+    if daemon._player._stream is None:
+        print("FAIL: the daemon never started playing")
         return 1
 
     start = time.monotonic()

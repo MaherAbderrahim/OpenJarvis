@@ -29,10 +29,10 @@ import sys
 import threading
 import time
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +162,24 @@ def strip_fillers(tokens: List[str]) -> List[str]:
     return [token for token in tokens if not _is_fillerish(token)]
 
 
-def is_wake_phrase(text: str, wake_token: str = "jarvis") -> bool:
+def wake_tokens(wake_token: str | Iterable[str]) -> List[str]:
+    """Return the list of accepted wake words.
+
+    A single word or several: the daemon answers to every one of them.
+    """
+    if isinstance(wake_token, str):
+        candidates = [wake_token]
+    else:
+        candidates = list(wake_token)
+    tokens: List[str] = []
+    for candidate in candidates:
+        word = (candidate or "").strip().lower()
+        if word and word not in tokens:
+            tokens.append(word)
+    return tokens
+
+
+def is_wake_phrase(text: str, wake_token: str | Iterable[str] = "jarvis") -> bool:
     """Whether *text* contains a wake phrase.
 
     The token may open the utterance (« Jarvis, envoie un mail ») or follow a
@@ -170,31 +187,36 @@ def is_wake_phrase(text: str, wake_token: str = "jarvis") -> bool:
     Jarvis mid-way does not trigger it.
     """
     tokens = joined_speech(text)
-    if wake_token not in tokens:
-        index = next(
-            (
-                i
-                for i, token in enumerate(tokens)
-                if _matches_wake_token(token, wake_token)
-            ),
-            None,
-        )
-        if index is None:
-            return False
-    else:
-        index = tokens.index(wake_token)
-    if index == 0:
-        return True
-    if tokens[index - 1] in _WAKE_PREFIXES:
-        return True
-    # "… Jarvis" as the whole utterance is a wake phrase too.
-    return len(tokens) <= 4
+    for word in wake_tokens(wake_token):
+        if word in tokens:
+            index = tokens.index(word)
+        else:
+            index = next(
+                (
+                    i
+                    for i, token in enumerate(tokens)
+                    if _matches_wake_token(token, word)
+                ),
+                None,
+            )
+            if index is None:
+                continue
+        if index == 0:
+            return True
+        if tokens[index - 1] in _WAKE_PREFIXES:
+            return True
+        # "… Jarvis" as the whole utterance is a wake phrase too.
+        if len(tokens) <= 4:
+            return True
+    return False
 
 
-def is_stop_phrase(text: str, wake_token: str = "jarvis") -> bool:
+def is_stop_phrase(text: str, wake_token: str | Iterable[str] = "jarvis") -> bool:
     """Whether *text* is *only* a wake phrase — the command terminator."""
     tokens = strip_fillers(joined_speech(text))
-    return len(tokens) == 1 and _matches_wake_token(tokens[0], wake_token)
+    if len(tokens) != 1:
+        return False
+    return any(_matches_wake_token(tokens[0], word) for word in wake_tokens(wake_token))
 
 
 def _rms(data: bytes) -> float:
@@ -304,6 +326,33 @@ def _decode_audio(audio: bytes, sample_rate: int):
     return data, rate
 
 
+def fill_output(
+    outdata,
+    data,
+    position: dict,
+    frames: int,
+) -> bool:
+    """Fill *outdata* with the next samples of *data*.
+
+    The sound card hands the buffer over with the shape
+    ``(channels, frames)`` — a mono stream gives ``(1, frames)`` — so the
+    samples are written on the flattened buffer. Returns ``False`` when the
+    audio is exhausted.
+    """
+    start = position["offset"]
+    end = start + frames
+    flat = outdata.reshape(-1)
+    if start >= len(data):
+        flat[:] = 0
+        return False
+    chunk = data[start:end]
+    flat[: len(chunk)] = chunk
+    if len(chunk) < frames:
+        flat[len(chunk) :] = 0
+    position["offset"] = end
+    return end < len(data)
+
+
 class SpeechPlayer:
     """Speak the answers without blocking the daemon, and cut them short.
 
@@ -358,8 +407,10 @@ class SpeechPlayer:
                 stream.abort()  # type: ignore[attr-defined]
         if thread is not None and thread.is_alive():
             # Waiting for the playback thread keeps the audio stack from
-            # being torn down while it is still writing.
-            thread.join(timeout=2.0)
+            # being torn down while it is still writing. The wait is short:
+            # a synthesis already in progress cannot be interrupted, and
+            # the thread stops on its own once it notices.
+            thread.join(timeout=0.5)
 
     def speak(self, synth: Callable[[], Tuple[bytes, int]], text: str = "") -> None:
         """Speak the audio returned by *synth*, replacing anything playing."""
@@ -410,15 +461,15 @@ class SpeechPlayer:
         position = {"offset": 0}
 
         def callback(outdata, frames, time_info, status):  # noqa: ANN001
-            start = position["offset"]
-            end = start + frames
-            if start >= len(data):
-                finished.set()
-                raise sd.CallbackStop
-            chunk = data[start:end]
-            outdata[: len(chunk)] = chunk
-            position["offset"] = end
-            if end >= len(data):
+            try:
+                more = fill_output(outdata, data, position, frames)
+                if not more:
+                    finished.set()
+                    raise sd.CallbackStop
+            except sd.CallbackStop:
+                raise
+            except Exception:  # noqa: BLE001 — never let the audio stack raise
+                logger.exception("Playback callback failed")
                 finished.set()
                 raise sd.CallbackStop
 
@@ -599,6 +650,7 @@ class WakeConfig:
     """Tunables of the wake word daemon."""
 
     wake_token: str = "jarvis"
+    wake_words: List[str] = field(default_factory=list)
     silence_seconds: float = 1.3
     listen_timeout_seconds: float = 300.0  # 5 minutes of silence aborts
     agent_timeout_seconds: float = 300.0
@@ -609,6 +661,11 @@ class WakeConfig:
     energy_threshold: float = 30.0
     language: str = ""
     model_size: str = ""
+
+    @property
+    def tokens(self) -> List[str]:
+        """Every word that wakes the daemon up."""
+        return wake_tokens([self.wake_token, *self.wake_words])
 
 
 class WakeWordDaemon:
@@ -744,7 +801,7 @@ class WakeWordDaemon:
             audio,
             format="wav",
             language=self.config.language or None,
-            hotwords=self.config.wake_token,
+            hotwords=", ".join(self.config.tokens),
         )
         return (result.text or "").strip()
 
@@ -816,7 +873,7 @@ class WakeWordDaemon:
         if self._state is WakeState.THINKING:
             # The agent is working. A wake word abandons its answer and
             # starts a new request; anything else is noise for now.
-            if is_wake_phrase(text, self.config.wake_token):
+            if is_wake_phrase(text, self.config.tokens):
                 self._cancel_agent()
                 self._player.cancel()
                 self._state = WakeState.LISTENING
@@ -830,7 +887,7 @@ class WakeWordDaemon:
             if self._player.is_echo(text):
                 # The assistant hearing its own voice through the speakers.
                 return
-            if is_wake_phrase(text, self.config.wake_token):
+            if is_wake_phrase(text, self.config.tokens):
                 # Interrupting: the answer being spoken stops right away.
                 self._player.cancel()
                 self._state = WakeState.LISTENING
@@ -841,7 +898,7 @@ class WakeWordDaemon:
             return
 
         if self._state is WakeState.LISTENING:
-            if is_stop_phrase(text, self.config.wake_token):
+            if is_stop_phrase(text, self.config.tokens):
                 command = " ".join(self._command).strip()
                 self._command = []
                 self._state = WakeState.IDLE

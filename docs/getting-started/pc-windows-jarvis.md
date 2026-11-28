@@ -269,11 +269,34 @@ réfléchit : c'est ce qui rend l'interruption possible. Pour la même
 raison, la voix de l'assistant entendue par le micro est reconnue comme
 un écho et ne réveille pas le daemon.
 
-### 6.4 Options
+### 6.4 Plusieurs phrases d'activation
+
+Par défaut, le daemon reconnaît « OK **jarvis** ». Vous pouvez lui
+ajouter d'autres mots — par exemple « OK **mongol** » :
+
+```toml
+# ~/.openjarvis/config.toml
+[speech]
+wake_words = "mongol"
+```
+
+La liste est séparée par des virgules. L'option `--also-wake` fait la
+même chose pour une session particulière :
+
+```powershell
+python -m openjarvis.cli wake --also-wake mongol
+```
+
+Chaque mot de la liste réveille le daemon **et** clôt la dictée en
+cours. Le premier mot reste celui de `--wake-word` (`jarvis` par
+défaut).
+
+### 6.5 Options
 
 | Option | Défaut | Rôle |
 |---|---|---|
 | `--wake-word TEXT` | `jarvis` | Le mot qui réveille (« OK **jarvis** »). |
+| `--also-wake TEXT` | — | Autre mot qui réveille, répétable. |
 | `--timeout FLOAT` | `300` | Secondes de silence avant abandon. |
 | `--silence FLOAT` | `1.3` | Secondes de silence qui clôturent une phrase. |
 | `--energy FLOAT` | `30` | Seuil de détection de la voix (RMS), relatif au bruit de fond. |
@@ -295,7 +318,7 @@ Whisper inventerait des phrases à partir du bruit de fond.
 La voix du daemon est **relue à chaque réponse** : une voix choisie dans
 la Console s'applique donc à la veille vocale sans redémarrer le daemon.
 
-### 6.5 Limitations connues
+### 6.6 Limitations connues
 
 - Le daemon **garde le micro ouvert** : le test micro de la Console peut se
   concurrencer à lui.

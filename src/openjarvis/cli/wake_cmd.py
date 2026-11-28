@@ -114,6 +114,15 @@ def _running_daemon() -> tuple[bool, int]:
     help="Ne pas annoncer la prise en charge de la commande.",
 )
 @click.option(
+    "--also-wake",
+    "also_wake",
+    multiple=True,
+    help=(
+        "Autre mot qui reveille le daemon (repetable). "
+        "Exemple : --also-wake mongol pour « OK mongol »."
+    ),
+)
+@click.option(
     "--model",
     default="small",
     show_default=True,
@@ -142,6 +151,7 @@ def wake(
     no_ack: bool,
     language: str,
     energy: float,
+    also_wake: tuple,
     model: str,
     log_file: str,
     force: bool,
@@ -163,8 +173,8 @@ def wake(
             pass
 
     _configure_logging(Path(log_file))
-    logger.info("Wake daemon starting (wake word: %s)", wake_word)
 
+    from openjarvis.core.config import load_config
     from openjarvis.speech.wake_word import (
         WakeConfig,
         WakeEvent,
@@ -173,8 +183,26 @@ def wake(
         write_daemon_identity,
     )
 
+    # The configuration file may name extra wake words; the command line
+    # adds its own. Both are accepted.
+    configured_words: list[str] = []
+    try:
+        configured = getattr(load_config().speech, "wake_words", "") or ""
+        configured_words = [word for word in configured.split(",") if word.strip()]
+    except Exception:  # noqa: BLE001 — the configuration is optional here
+        configured_words = []
+
+    words = [
+        word for word in [*(configured_words or []), *also_wake] if str(word).strip()
+    ]
+    logger.info(
+        "Wake daemon starting (wake words: %s)",
+        ", ".join([wake_word, *words]) or wake_word,
+    )
+
     config = WakeConfig(
         wake_token=wake_word.strip().lower() or "jarvis",
+        wake_words=[str(word).strip().lower() for word in words],
         silence_seconds=silence,
         listen_timeout_seconds=timeout,
         execute=not no_exec,
@@ -217,10 +245,11 @@ def wake(
     _PID_FILE.parent.mkdir(parents=True, exist_ok=True)
     write_daemon_identity(_PID_FILE, os.getpid(), process_create_time(os.getpid()))
     try:
+        phrases = " ou ".join(f"« OK {word} »" for word in config.tokens)
         console.print(
             f"[bold cyan]Veille vocale active[/bold cyan] — dites "
-            f"« OK {config.wake_token} », puis votre commande, "
-            f"puis « OK {config.wake_token} » pour l'envoyer."
+            f"{phrases}, puis votre commande, "
+            f"puis {phrases} pour l'envoyer."
         )
         daemon.run()
     finally:
