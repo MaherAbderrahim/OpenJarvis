@@ -249,7 +249,9 @@ def wake(
         console.print(
             f"[bold cyan]Veille vocale active[/bold cyan] — dites "
             f"{phrases}, puis votre commande, "
-            f"puis {phrases} pour l'envoyer."
+            f"puis {phrases} pour l'envoyer. "
+            f"Vous pouvez aussi enchaîner : "
+            f"« votre commande OK {config.tokens[0]} » part tout de suite."
         )
         daemon.run()
     finally:
