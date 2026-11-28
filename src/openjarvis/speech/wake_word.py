@@ -113,6 +113,23 @@ def normalize_speech(text: str) -> List[str]:
     return [word for word in cleaned.split() if word]
 
 
+def _matches_wake_token(token: str, wake_token: str) -> bool:
+    """Whether *token* is the wake word, allowing for transcription slips.
+
+    A small speech-to-text model does not always spell a proper name the
+    same way: "Jarvis" comes back as "Jervis", "Harvis" or "Charvis". The
+    similarity cutoff is tight enough to leave ordinary French words such
+    as "service" out.
+    """
+    if token == wake_token:
+        return True
+    if len(wake_token) < 4:
+        return False
+    from difflib import SequenceMatcher
+
+    return SequenceMatcher(None, token, wake_token).ratio() >= 0.7
+
+
 def strip_fillers(tokens: List[str]) -> List[str]:
     """Remove filler words from a token list."""
     return [token for token in tokens if token not in _FILLERS]
@@ -127,8 +144,18 @@ def is_wake_phrase(text: str, wake_token: str = "jarvis") -> bool:
     """
     tokens = normalize_speech(text)
     if wake_token not in tokens:
-        return False
-    index = tokens.index(wake_token)
+        index = next(
+            (
+                i
+                for i, token in enumerate(tokens)
+                if _matches_wake_token(token, wake_token)
+            ),
+            None,
+        )
+        if index is None:
+            return False
+    else:
+        index = tokens.index(wake_token)
     if index == 0:
         return True
     if tokens[index - 1] in _WAKE_PREFIXES:
@@ -140,7 +167,7 @@ def is_wake_phrase(text: str, wake_token: str = "jarvis") -> bool:
 def is_stop_phrase(text: str, wake_token: str = "jarvis") -> bool:
     """Whether *text* is *only* a wake phrase — the command terminator."""
     tokens = strip_fillers(normalize_speech(text))
-    return tokens == [wake_token]
+    return len(tokens) == 1 and _matches_wake_token(tokens[0], wake_token)
 
 
 def _rms(data: bytes) -> float:
@@ -152,6 +179,69 @@ def _rms(data: bytes) -> float:
         return 0.0
     shorts = struct.unpack(f"{count}h", data[: count * 2])
     return (sum(s * s for s in shorts) / count) ** 0.5
+
+
+def pcm_amplitude(frames: List[bytes]) -> Tuple[float, int]:
+    """Return the (RMS, peak) amplitude of 16-bit PCM *frames*."""
+    import array
+
+    total = 0
+    count = 0
+    peak = 0
+    for frame in frames:
+        samples = array.array("h")
+        samples.frombytes(frame[: len(frame) - (len(frame) % 2)])
+        if not samples:
+            continue
+        total += sum(value * value for value in samples)
+        count += len(samples)
+        peak = max(peak, max(samples), -min(samples))
+    if count == 0:
+        return 0.0, 0
+    return (total / count) ** 0.5, peak
+
+
+def normalize_frames(
+    frames: List[bytes],
+    *,
+    target_rms: float = 4000.0,
+    max_peak: float = 29000.0,
+    max_gain: float = 64.0,
+) -> Tuple[List[bytes], float]:
+    """Scale *frames* up to the level the speech-to-text model expects.
+
+    A laptop microphone in a quiet room delivers a very weak signal: the
+    ambient noise sits around an RMS of 20 and a normal speaking voice
+    around 150, against a full scale of 32768. The speech-to-text model —
+    and above it the silence filter — work on amplitudes they never see in
+    training, so they both give up on the clip.
+
+    The gain is derived from the RMS but capped so the loudest sample does
+    not clip, and it never shrinks an already healthy recording.
+    """
+    rms, peak = pcm_amplitude(frames)
+    if rms <= 0.0 or peak <= 0:
+        return frames, 1.0
+
+    gain = min(target_rms / rms, max_peak / peak, max_gain)
+    if gain < 1.05:
+        return frames, 1.0
+
+    import array
+
+    scaled: List[bytes] = []
+    for frame in frames:
+        samples = array.array("h")
+        samples.frombytes(frame[: len(frame) - (len(frame) % 2)])
+        for index, value in enumerate(samples):
+            amplified = int(value * gain)
+            if amplified > 32767:
+                amplified = 32767
+            elif amplified < -32768:
+                amplified = -32768
+            samples[index] = amplified
+        scaled.append(samples.tobytes())
+    return scaled, gain
 
 
 def frames_to_wav(frames: List[bytes], sample_rate: int = _SAMPLE_RATE) -> bytes:
@@ -171,6 +261,10 @@ class UtteranceSegmenter:
     A simple energy gate with an adaptive noise floor: the threshold follows
     the quietest recent frames, so a noisy room does not make the daemon
     deaf and a silent room does not make it hallucinate.
+
+    The floor is deliberately low. A laptop microphone in a quiet room sits
+    around an RMS of 20-40 and a normal speaking voice around 150-400, so a
+    threshold of a few hundred misses most of what is actually said.
     """
 
     def __init__(
@@ -180,8 +274,9 @@ class UtteranceSegmenter:
         silence_seconds: float = 1.3,
         min_speech_seconds: float = 0.25,
         max_seconds: float = 20.0,
-        noise_multiplier: float = 3.0,
-        min_threshold: float = 300.0,
+        noise_multiplier: float = 2.0,
+        min_threshold: float = 40.0,
+        preroll_seconds: float = 0.3,
     ) -> None:
         self.sample_rate = sample_rate
         self.silence_seconds = silence_seconds
@@ -189,18 +284,32 @@ class UtteranceSegmenter:
         self.max_seconds = max_seconds
         self.noise_multiplier = noise_multiplier
         self.min_threshold = min_threshold
+        self.preroll_seconds = preroll_seconds
 
         self._frames: List[bytes] = []
+        self._preroll: List[bytes] = []
         self._speaking = False
         self._silence_blocks = 0
         self._noise_floor = min_threshold
+        self._peak = 0.0
         self._block_seconds = 0.0
+        # Statistics of the last completed utterance, for diagnostics.
+        self.last_peak = 0.0
+        self.last_rms = 0.0
+        self.last_gain = 1.0
 
     def _chunks_per_second(self) -> float:
         return self.sample_rate / _BLOCK
 
     def _silence_blocks_needed(self) -> int:
         return max(1, int(self.silence_seconds * self._chunks_per_second()))
+
+    def _preroll_blocks(self) -> int:
+        return max(1, int(self.preroll_seconds * self._chunks_per_second()))
+
+    def _min_transcribe_blocks(self) -> int:
+        """Shortest clip the speech-to-text silence filter can work with."""
+        return max(1, int(0.5 * self._chunks_per_second()))
 
     def _threshold(self) -> float:
         return max(self.min_threshold, self._noise_floor * self.noise_multiplier)
@@ -214,13 +323,23 @@ class UtteranceSegmenter:
         """Feed one block of audio; return a WAV utterance when it ends."""
         amplitude = _rms(frame)
         if amplitude < self._noise_floor:
-            # Track the quiet floor, but never below the absolute minimum.
+            # Adapt down quickly so a quiet room is handled at once...
             self._noise_floor = max(self.min_threshold, amplitude)
+        else:
+            # ...and up slowly, so a louder room does not make the daemon
+            # deaf for the rest of the session.
+            self._noise_floor += (amplitude - self._noise_floor) * 0.002
+            self._noise_floor = max(self.min_threshold, self._noise_floor)
 
         threshold = self._threshold()
         if amplitude > threshold:
+            if not self._speaking:
+                # Pre-roll: a few frames of context before the speech help
+                # the speech-to-text silence filter detect it.
+                self._frames = list(self._preroll)
             self._speaking = True
             self._silence_blocks = 0
+            self._peak = max(self._peak, amplitude)
             self._frames.append(frame)
         elif self._speaking:
             self._silence_blocks += 1
@@ -228,6 +347,9 @@ class UtteranceSegmenter:
             if self._silence_blocks >= self._silence_blocks_needed():
                 return self._finish()
         else:
+            self._preroll.append(frame)
+            if len(self._preroll) > self._preroll_blocks():
+                del self._preroll[: -self._preroll_blocks()]
             return None
 
         # Safety valve: never let an utterance grow without bound.
@@ -238,9 +360,11 @@ class UtteranceSegmenter:
 
     def _finish(self) -> Optional[bytes]:
         frames = self._frames
+        peak = self._peak
         self._frames = []
         self._speaking = False
         self._silence_blocks = 0
+        self._peak = 0.0
         if not frames:
             return None
         min_blocks = max(1, int(self.min_speech_seconds * self._chunks_per_second()))
@@ -252,9 +376,19 @@ class UtteranceSegmenter:
             and _rms(frames[kept - 1]) <= self._threshold()
         ):
             kept -= 1
+        # A clip shorter than half a second is dropped entirely by the
+        # speech-to-text silence filter, so keep enough audio to be usable.
+        minimum = self._min_transcribe_blocks()
+        if kept < minimum:
+            kept = min(len(frames), minimum)
         frames = frames[:kept]
         if len(frames) < min_blocks:
             return None
+        rms, sample_peak = pcm_amplitude(frames)
+        frames, gain = normalize_frames(frames)
+        self.last_peak = max(peak, sample_peak)
+        self.last_rms = rms
+        self.last_gain = gain
         return frames_to_wav(frames, self.sample_rate)
 
 
@@ -268,8 +402,8 @@ class WakeConfig:
     agent_timeout_seconds: float = 300.0
     execute: bool = True
     speak: bool = True
-    energy_multiplier: float = 3.0
-    energy_threshold: float = 300.0
+    energy_multiplier: float = 2.0
+    energy_threshold: float = 40.0
     language: str = ""
 
 
@@ -381,6 +515,14 @@ class WakeWordDaemon:
                     utterance = segmenter.feed(frame)
                     if utterance:
                         self._utterances.put(utterance)
+                        logger.info(
+                            "utterance captured (RMS %.0f, pic %.0f, gain x%.1f, "
+                            "seuil %.0f)",
+                            segmenter.last_rms,
+                            segmenter.last_peak,
+                            segmenter.last_gain,
+                            segmenter.threshold,
+                        )
         except Exception as exc:  # noqa: BLE001 — a dead mic must be reported
             logger.exception("Microphone capture failed")
             self._emit(WakeEvent("error", detail=f"Microphone: {exc}"))

@@ -14,7 +14,9 @@ from openjarvis.speech.wake_word import (
     frames_to_wav,
     is_stop_phrase,
     is_wake_phrase,
+    normalize_frames,
     normalize_speech,
+    pcm_amplitude,
     strip_fillers,
 )
 
@@ -131,6 +133,56 @@ def test_frames_to_wav_header():
     data = frames_to_wav([_pcm(1000)])
     assert data[:4] == b"RIFF"
     assert data[8:12] == b"WAVE"
+
+
+# --- signal normalisation ---------------------------------------------------
+
+
+def test_normalize_frames_boosts_a_quiet_recording():
+    """A laptop microphone is far too quiet for the speech-to-text model."""
+    quiet = [_pcm(50)]
+    scaled, gain = normalize_frames(quiet)
+
+    assert gain > 1.0
+    rms, _ = pcm_amplitude(scaled)
+    assert rms > 1000
+
+
+def test_normalize_frames_never_clips():
+    loud = [_pcm(30000)]
+    scaled, gain = normalize_frames(loud)
+
+    assert gain == 1.0
+    _, peak = pcm_amplitude(scaled)
+    assert peak <= 32767
+
+
+def test_normalize_frames_leaves_a_healthy_recording_alone():
+    healthy = [_pcm(8000)]
+    scaled, gain = normalize_frames(healthy)
+
+    assert gain == 1.0
+    assert scaled == healthy
+
+
+def test_segmenter_normalizes_the_clip_it_returns():
+    """The daemon hands the model a clip at the level the model expects."""
+    segmenter = UtteranceSegmenter(silence_seconds=0.2, min_speech_seconds=0.05)
+    loud = _pcm(120)
+    quiet = _pcm(5)
+
+    result = None
+    for _ in range(20):
+        result = segmenter.feed(loud) or result
+    for _ in range(30):
+        out = segmenter.feed(quiet)
+        if out:
+            result = out
+            break
+
+    assert result is not None
+    assert segmenter.last_gain > 1.0
+    assert segmenter.last_rms < 1000
 
 
 # --- daemon state machine --------------------------------------------------

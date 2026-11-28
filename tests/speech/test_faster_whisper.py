@@ -196,13 +196,22 @@ def test_faster_whisper_hotwords_enable_vad_filter():
     """A vocabulary hint is forwarded, always together with the VAD filter.
 
     Hotwords alone can make Whisper "hear" the hinted word in noise (#1301).
+    The filter itself is relaxed: the library defaults reject a short,
+    quiet laptop recording outright.
     """
     model = _mock_model()
     response = model.transcribe.return_value
     calls = []
 
-    def transcribe(path, *, hotwords=None, vad_filter=False):
-        calls.append((hotwords, vad_filter))
+    def transcribe(
+        path,
+        *,
+        hotwords=None,
+        vad_filter=False,
+        vad_parameters=None,
+        no_speech_threshold=None,
+    ):
+        calls.append((hotwords, vad_filter, vad_parameters))
         return response
 
     model.transcribe = transcribe
@@ -210,7 +219,43 @@ def test_faster_whisper_hotwords_enable_vad_filter():
         backend = FasterWhisperBackend(model_size="base", device="cpu")
         backend.transcribe(b"audio", hotwords="Jarvis")
 
-    assert calls == [("Jarvis", True)]
+    first = calls[0]
+    assert first[0] == "Jarvis"
+    assert first[1] is True
+    assert first[2]["threshold"] < 0.5
+
+
+def test_faster_whisper_retries_without_vad_when_filter_empties_the_clip():
+    """A silence filter that discards everything must not lose the audio.
+
+    The clip comes from an energy gate, so it does hold speech: the
+    backend transcribes it again without the filter.
+    """
+    model = _mock_model()
+    info = MagicMock(language="fr", language_probability=0.9, duration=1.0)
+    calls = []
+
+    def transcribe(
+        path,
+        *,
+        hotwords=None,
+        vad_filter=False,
+        vad_parameters=None,
+        no_speech_threshold=None,
+    ):
+        calls.append(vad_filter)
+        if vad_filter:
+            return ([], info)
+        segment = MagicMock(text=" OK Jarvis", start=0.0, end=1.0)
+        return ([segment], info)
+
+    model.transcribe = transcribe
+    with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
+        backend = FasterWhisperBackend(model_size="base", device="cpu")
+        result = backend.transcribe(b"audio", hotwords="jarvis")
+
+    assert calls == [True, False]
+    assert result.text == "OK Jarvis"
 
 
 def test_faster_whisper_older_model_accepts_audio_without_unsupported_hint():

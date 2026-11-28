@@ -23,6 +23,20 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Silero VAD settings used when a vocabulary hint is supplied.
+#
+# The library defaults are too strict for a laptop microphone: the speech
+# threshold of 0.5 is never reached by a quiet recording, and the default
+# 2 second silence window discards every clip shorter than that — which is
+# exactly what a wake word is. These values accept short utterances and
+# keep a comfortable margin around the speech.
+_VAD_PARAMETERS = {
+    "threshold": 0.15,
+    "min_speech_duration_ms": 100,
+    "min_silence_duration_ms": 200,
+    "speech_pad_ms": 300,
+}
+
 
 @SpeechRegistry.register("faster-whisper")
 class FasterWhisperBackend(SpeechBackend):
@@ -97,6 +111,18 @@ class FasterWhisperBackend(SpeechBackend):
         self._last_error = None
         return self._model
 
+    def _run_model(
+        self,
+        model: WhisperModel,
+        path: str,
+        kwargs: dict,
+    ) -> tuple[str, list, object]:
+        """Transcribe *path* and return (text, segments, info)."""
+        segments_iter, info = model.transcribe(path, **kwargs)
+        segments_list = list(segments_iter)
+        text = "".join(seg.text for seg in segments_list).strip()
+        return text, segments_list, info
+
     def transcribe(
         self,
         audio: bytes,
@@ -123,16 +149,37 @@ class FasterWhisperBackend(SpeechBackend):
                 if language:
                     kwargs["language"] = language
                 # Older supported Faster-Whisper releases lack this keyword.
-                if hotwords and "hotwords" in signature(model.transcribe).parameters:
+                use_hotwords = bool(hotwords) and (
+                    "hotwords" in signature(model.transcribe).parameters
+                )
+
+                if use_hotwords:
                     # A vocabulary hint fixes names Whisper otherwise
                     # mishears ("Jarvis" -> "Charis", "Service"). On its own
                     # it can make the model "hear" the hinted word in noise,
                     # so it always comes with the VAD filter (#1301).
                     kwargs["hotwords"] = hotwords
-                    kwargs["vad_filter"] = True
-
-                segments_iter, info = model.transcribe(tmp.name, **kwargs)
-                segments_list = list(segments_iter)
+                    vad_kwargs = dict(kwargs)
+                    vad_kwargs["vad_filter"] = True
+                    vad_kwargs["vad_parameters"] = dict(_VAD_PARAMETERS)
+                    text, segments_list, info = self._run_model(
+                        model, tmp.name, vad_kwargs
+                    )
+                    if not text:
+                        # The silence filter threw the whole utterance away.
+                        # The clip comes from an energy gate, so it holds
+                        # speech: transcribe it raw instead of losing it.
+                        logger.info(
+                            "Silence filter discarded the whole clip; "
+                            "retrying without it"
+                        )
+                        raw_kwargs = dict(kwargs)
+                        raw_kwargs["no_speech_threshold"] = None
+                        text, segments_list, info = self._run_model(
+                            model, tmp.name, raw_kwargs
+                        )
+                else:
+                    text, segments_list, info = self._run_model(model, tmp.name, kwargs)
             finally:
                 try:
                     os.unlink(tmp.name)
@@ -147,7 +194,6 @@ class FasterWhisperBackend(SpeechBackend):
             raise
 
         # Build result
-        text = "".join(seg.text for seg in segments_list).strip()
         segments = [
             Segment(
                 text=seg.text.strip(),

@@ -82,15 +82,16 @@ def _running_daemon() -> tuple[bool, int]:
 )
 @click.option(
     "--language",
-    default="",
-    help="Force the transcription language (e.g. 'fr'). Auto by default.",
+    default="fr",
+    show_default=True,
+    help="Langue de transcription (fr, en, ...). 'auto' pour la detection auto.",
 )
 @click.option(
     "--energy",
-    default=300.0,
+    default=40.0,
     show_default=True,
     type=float,
-    help="RMS threshold above which the microphone picks up speech.",
+    help="RMS seuil au-dessus duquel le micro capte la parole.",
 )
 @click.option(
     "--log-file",
@@ -147,7 +148,10 @@ def wake(
         listen_timeout_seconds=timeout,
         execute=not no_exec,
         speak=not no_speak,
-        language=language,
+        # "auto" means "let Whisper decide"; on a short utterance its guess
+        # is unreliable, and a French word read as English never matches the
+        # wake word.
+        language="" if language.strip().lower() == "auto" else language.strip(),
         energy_threshold=energy,
     )
 
