@@ -41,17 +41,40 @@ if (-not (Test-Path $jarvis)) {
 }
 
 # 1. Le moteur local doit tourner (Ollama). On le demarre s'il est absent.
-$ollamaUp = $false
-try {
-    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:11434/api/tags' -UseBasicParsing -TimeoutSec 3
-    $ollamaUp = $r.StatusCode -eq 200
-} catch {
-    $ollamaUp = $false
+function Test-OllamaUp {
+    try {
+        $r = Invoke-WebRequest -Uri 'http://127.0.0.1:11434/api/tags' -UseBasicParsing -TimeoutSec 3
+        return $r.StatusCode -eq 200
+    } catch {
+        return $false
+    }
+}
+
+$ollamaUp = Test-OllamaUp
+if (-not $ollamaUp) {
+    # Au demarrage de session, l'application Ollama (raccourci "Startup")
+    # prend elle-meme le port : on lui laisse le temps avant de lancer notre
+    # propre serveur, sinon les deux se disputent le port 11434.
+    for ($i = 0; $i -lt 6; $i++) {
+        Start-Sleep -Seconds 5
+        if (Test-OllamaUp) { $ollamaUp = $true; break }
+    }
 }
 if (-not $ollamaUp) {
-    $ollama = Get-Command ollama -ErrorAction SilentlyContinue
-    if ($ollama) {
-        Start-Process -FilePath $ollama.Source -ArgumentList 'serve' -WindowStyle Hidden
+    # "Get-Command ollama" echoue dans une session non interactive : on
+    # cherche aussi l'installation par defaut.
+    $ollamaExe = (Get-Command ollama -ErrorAction SilentlyContinue).Source
+    if (-not $ollamaExe) {
+        $candidates = @(
+            (Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'),
+            'C:\Program Files\Ollama\ollama.exe'
+        )
+        foreach ($candidate in $candidates) {
+            if (Test-Path $candidate) { $ollamaExe = $candidate; break }
+        }
+    }
+    if ($ollamaExe) {
+        Start-Process -FilePath $ollamaExe -ArgumentList 'serve' -WindowStyle Hidden
         Start-Sleep -Seconds 5
     }
 }
