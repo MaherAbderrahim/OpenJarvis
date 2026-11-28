@@ -231,14 +231,20 @@ Veille vocale active — dites « OK jarvis », puis votre commande, puis « OK 
 | `--wake-word TEXT` | `jarvis` | Le mot qui réveille (« OK **jarvis** »). |
 | `--timeout FLOAT` | `300` | Secondes de silence avant abandon. |
 | `--silence FLOAT` | `1.3` | Secondes de silence qui clôturent une phrase. |
-| `--energy FLOAT` | `300` | Seuil de détection de la voix (RMS). |
-| `--language TEXT` | auto | Force la langue de transcription (`fr`). |
+| `--energy FLOAT` | `30` | Seuil de détection de la voix (RMS), relatif au bruit de fond. |
+| `--language TEXT` | `fr` | Langue de transcription ; `auto` pour laisser Whisper décider. |
+| `--model TEXT` | `small` | Modèle faster-whisper du daemon (`base`, `small`, `medium`). |
 | `--no-exec` | — | Transcrit sans exécuter l'agent (pour tester). |
 | `--no-speak` | — | N'annoncer pas les réponses. |
 | `--log-file PATH` | `~/.openjarvis/wake.log` | Journal du daemon. |
 
 Un fichier `~/.openjarvis/wake.pid` empêche deux daemons de tourner en
 même temps.
+
+Le signal du micro d'un portable est très faible : chaque phrase capturée
+est donc **remontée en volume** avant la transcription, et un filtre de
+silence décide de ce qui est réellement de la parole. Sans ce filtre,
+Whisper inventerait des phrases à partir du bruit de fond.
 
 ### 6.4 Limitations connues
 
@@ -335,6 +341,8 @@ Get-Content ~\.openjarvis\wake.log -Tail 30
 - Micro muet → baissez `--energy`.
 - Mot de veille mal reconnu → essayez `--wake-word jarvis` (défaut) ou
   `--wake-word hey`.
+- Phrases inventées dans le journal → le filtre de silence a été
+  contourné ; vérifiez que `--model` n'est pas sur `auto`.
 - Un autre daemon tourne déjà → le message « La veille vocale est déjà
   active » s'affiche ; arrêtez l'autre processus ou utilisez `--force`.
 
