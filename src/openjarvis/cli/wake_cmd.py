@@ -103,7 +103,7 @@ def _running_daemon() -> tuple[bool, int]:
 )
 @click.option(
     "--energy",
-    default=40.0,
+    default=30.0,
     show_default=True,
     type=float,
     help="RMS seuil au-dessus duquel le micro capte la parole.",

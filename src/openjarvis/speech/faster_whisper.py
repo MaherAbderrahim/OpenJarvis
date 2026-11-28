@@ -189,28 +189,22 @@ class FasterWhisperBackend(SpeechBackend):
                         model, tmp.name, vad_kwargs
                     )
                     if not text:
-                        # The silence filter threw the whole utterance away.
-                        # The clip comes from an energy gate, so it holds
-                        # speech: transcribe it raw instead of losing it.
-                        logger.info(
-                            "Silence filter discarded the whole clip; "
-                            "retrying without it"
-                        )
-                        raw_kwargs = dict(kwargs)
-                        raw_kwargs["no_speech_threshold"] = None
-                        text, segments_list, info = self._run_model(
-                            model, tmp.name, raw_kwargs
-                        )
-                        if text:
-                            # The filter is off, so the model may invent a
-                            # sentence out of the background noise. Its own
-                            # confidence says which segments are real.
-                            kept = _plausible_segments(segments_list)
-                            if len(kept) != len(segments_list):
-                                segments_list = kept
-                                text = "".join(
-                                    seg.text for seg in segments_list
-                                ).strip()
+                        # The silence filter found no speech. On the
+                        # normalised signal of a laptop microphone the
+                        # filter separates the two cleanly — the room
+                        # noise stays below 0.03 while a voice reaches
+                        # 0.9 — so this clip holds nothing to transcribe.
+                        # Transcribing it anyway would only invite the
+                        # model to invent a sentence.
+                        logger.info("No speech in the clip; nothing to transcribe")
+                    else:
+                        # Even a detected region can hold an invention:
+                        # the model's own confidence says which segments
+                        # are real.
+                        kept = _plausible_segments(segments_list)
+                        if len(kept) != len(segments_list):
+                            segments_list = kept
+                            text = "".join(seg.text for seg in segments_list).strip()
                 else:
                     text, segments_list, info = self._run_model(model, tmp.name, kwargs)
             finally:

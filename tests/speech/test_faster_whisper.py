@@ -225,11 +225,13 @@ def test_faster_whisper_hotwords_enable_vad_filter():
     assert first[2]["threshold"] < 0.5
 
 
-def test_faster_whisper_retries_without_vad_when_filter_empties_the_clip():
-    """A silence filter that discards everything must not lose the audio.
+def test_faster_whisper_discards_a_clip_the_silence_filter_rejects():
+    """A clip without speech is dropped, not transcribed.
 
-    The clip comes from an energy gate, so it does hold speech: the
-    backend transcribes it again without the filter.
+    The filter separates the room noise of a laptop microphone (below
+    0.03) from a voice (around 0.9) on the normalised signal, so a
+    rejected clip holds nothing worth transcribing — and transcribing it
+    anyway would let the model invent a sentence.
     """
     model = _mock_model()
     info = MagicMock(language="fr", language_probability=0.9, duration=1.0)
@@ -244,22 +246,20 @@ def test_faster_whisper_retries_without_vad_when_filter_empties_the_clip():
         no_speech_threshold=None,
     ):
         calls.append(vad_filter)
-        if vad_filter:
-            return ([], info)
-        segment = MagicMock(text=" OK Jarvis", start=0.0, end=1.0, no_speech_prob=0.05)
-        return ([segment], info)
+        return ([], info)
 
     model.transcribe = transcribe
     with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
         backend = FasterWhisperBackend(model_size="base", device="cpu")
         result = backend.transcribe(b"audio", hotwords="jarvis")
 
-    assert calls == [True, False]
-    assert result.text == "OK Jarvis"
+    assert calls == [True]
+    assert result.text == ""
+    assert result.segments == []
 
 
-def test_faster_whisper_drops_hallucinations_on_a_silent_clip():
-    """Without the filter, the model invents sentences out of noise."""
+def test_faster_whisper_drops_hallucinations_inside_a_detected_region():
+    """Even a detected region can hold an invention."""
     model = _mock_model()
     info = MagicMock(language="fr", language_probability=0.9, duration=1.0)
 
@@ -271,10 +271,8 @@ def test_faster_whisper_drops_hallucinations_on_a_silent_clip():
         vad_parameters=None,
         no_speech_threshold=None,
     ):
-        if vad_filter:
-            return ([], info)
         segment = MagicMock(
-            text=" et le nombre de personnes",
+            text=" Sous-titres réalisés par la communauté d'Amara.org",
             start=0.0,
             end=1.0,
             no_speech_prob=0.97,

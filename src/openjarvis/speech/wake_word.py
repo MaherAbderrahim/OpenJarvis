@@ -301,7 +301,7 @@ class UtteranceSegmenter:
         min_speech_seconds: float = 0.25,
         max_seconds: float = 20.0,
         noise_multiplier: float = 2.0,
-        min_threshold: float = 40.0,
+        min_threshold: float = 30.0,
         preroll_seconds: float = 0.3,
     ) -> None:
         self.sample_rate = sample_rate
@@ -429,7 +429,7 @@ class WakeConfig:
     execute: bool = True
     speak: bool = True
     energy_multiplier: float = 2.0
-    energy_threshold: float = 40.0
+    energy_threshold: float = 30.0
     language: str = ""
     model_size: str = ""
 

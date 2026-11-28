@@ -37,6 +37,21 @@ def as_frames(wav: bytes) -> list[bytes]:
     return [raw]
 
 
+def attenuate(frames: list[bytes], target_rms: float) -> list[bytes]:
+    """Bring the clip down to the level a laptop microphone delivers."""
+    import array
+
+    samples = array.array("h")
+    for frame in frames:
+        samples.frombytes(frame)
+    rms = (sum(v * v for v in samples) / len(samples)) ** 0.5
+    factor = target_rms / rms if rms else 1.0
+    out = array.array("h")
+    for value in samples:
+        out.append(max(-32768, min(32767, int(value * factor))))
+    return [out.tobytes()]
+
+
 def main() -> None:
     model_size = sys.argv[1] if len(sys.argv) > 1 else "small"
     backend = FasterWhisperBackend(
@@ -45,7 +60,7 @@ def main() -> None:
     print(f"model: {model_size}")
 
     for phrase in PHRASES:
-        frames = as_frames(synthesize(phrase))
+        frames = attenuate(as_frames(synthesize(phrase)), 50.0)
         scaled, gain = normalize_frames(frames)
         clip = b"".join(scaled)
         result = backend.transcribe(
