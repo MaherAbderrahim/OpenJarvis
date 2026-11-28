@@ -30,7 +30,8 @@ import time
 import wave
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, List, Optional
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -545,15 +546,91 @@ class WakeWordDaemon:
                 logger.debug("Wake event handler failed", exc_info=True)
 
 
+def process_create_time(pid: int) -> Optional[float]:
+    """Return the creation time of *pid*, or None when it cannot be read.
+
+    The creation time is what makes a PID verifiable: after a reboot the
+    operating system hands out the same PID numbers again, so a bare PID
+    file can point at an unrelated process.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        return float(psutil.Process(pid).create_time())
+    except Exception:  # noqa: BLE001 — no such process, or no permission
+        return None
+
+
+def read_daemon_identity(path) -> Tuple[Optional[int], Optional[float]]:
+    """Read the ``(pid, creation_time)`` pair written by the daemon."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None, None
+    if not raw:
+        return None, None
+    parts = raw.replace(",", " ").split()
+    try:
+        pid = int(parts[0])
+    except (IndexError, ValueError):
+        return None, None
+    created: Optional[float] = None
+    if len(parts) > 1:
+        try:
+            created = float(parts[1])
+        except ValueError:
+            created = None
+    return pid, created
+
+
+def write_daemon_identity(path, pid: int, created: Optional[float]) -> None:
+    """Record the daemon's PID and creation time."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if created is None:
+        target.write_text(str(pid), encoding="utf-8")
+    else:
+        target.write_text(f"{pid} {created}", encoding="utf-8")
+
+
+def daemon_is_running(path) -> Tuple[bool, Optional[int]]:
+    """Whether the daemon that wrote *path* is still alive.
+
+    The PID alone is not enough: after a reboot the same PID can belong to
+    an unrelated process, which would make a stale file look like a live
+    daemon. The recorded creation time settles it.
+
+    A file without a creation time cannot be verified (it was written by an
+    older version), so it is treated as stale rather than as a lock: after
+    an upgrade the daemon must still be able to start.
+    """
+    pid, created = read_daemon_identity(path)
+    if not pid or created is None:
+        return False, None
+    actual = process_create_time(pid)
+    if actual is None:
+        return False, None
+    if abs(actual - created) > 2.0:
+        # The PID was recycled by another process.
+        return False, None
+    return True, pid
+
+
 __all__ = [
     "WakeConfig",
     "WakeEvent",
     "WakeState",
     "WakeWordDaemon",
     "UtteranceSegmenter",
+    "daemon_is_running",
     "frames_to_wav",
     "is_stop_phrase",
     "is_wake_phrase",
     "normalize_speech",
+    "process_create_time",
+    "read_daemon_identity",
     "strip_fillers",
+    "write_daemon_identity",
 ]

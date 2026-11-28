@@ -55,15 +55,16 @@ foreach ($port in @(8000, 5173, 11434)) {
 }
 
 # Veille vocale
+# On ne se fie pas au seul fichier PID : apres un redemarrage, le systeme
+# reutilise les numeros de PID, et un fichier perime designe alors un
+# processus sans rapport. On cherche le vrai processus.
 $lines += ''
 $lines += '--- Veille vocale "OK Jarvis" ---'
-$pidFile = Join-Path $env:USERPROFILE '.openjarvis\wake.pid'
-$wakePid = 0
-if (Test-Path $pidFile) {
-    try { $wakePid = [int](Get-Content $pidFile -Raw).Trim() } catch { $wakePid = 0 }
-}
-if ($wakePid -gt 0 -and (Get-Process -Id $wakePid -ErrorAction SilentlyContinue)) {
-    $lines += "  daemon ACTIF (PID $wakePid)"
+$wakeProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'openjarvis\.cli\s+wake' } |
+    Select-Object -First 1
+if ($wakeProc) {
+    $lines += "  daemon ACTIF (PID $($wakeProc.ProcessId), cree $($wakeProc.CreationDate))"
 } else {
     $lines += '  daemon INACTIF'
 }

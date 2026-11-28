@@ -35,36 +35,18 @@ def _configure_logging(log_path: Path) -> None:
     root.addHandler(console)
 
 
-def _pid_alive(pid: int) -> bool:
-    """Whether a process with this PID is running."""
-    if pid <= 0:
-        return False
-    try:
-        import psutil  # type: ignore
-    except ImportError:
-        psutil = None  # type: ignore
-    if psutil is not None:
-        return psutil.pid_exists(pid)
-    if os.name == "nt":
-        import ctypes
+def _running_daemon() -> tuple[bool, int]:
+    """Whether a wake daemon is already running.
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-        if handle:
-            ctypes.windll.kernel32.CloseHandle(handle)
-            return True
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    The PID file records the PID *and* the daemon's creation time: after a
+    reboot the operating system hands the same PID numbers out again, so a
+    bare PID check would mistake an unrelated process (a service, say) for
+    a live daemon and refuse to start.
+    """
+    from openjarvis.speech.wake_word import daemon_is_running
 
-
-def _read_pid() -> int:
-    try:
-        return int(_PID_FILE.read_text(encoding="utf-8").strip() or 0)
-    except (OSError, ValueError):
-        return 0
+    alive, pid = daemon_is_running(_PID_FILE)
+    return alive, pid or 0
 
 
 @click.command("wake")
@@ -136,17 +118,28 @@ def wake(
     console = Console()
 
     if not force:
-        running = _read_pid()
-        if running and _pid_alive(running):
+        running, running_pid = _running_daemon()
+        if running:
             console.print(
-                f"[red]La veille vocale est déjà active (PID {running}).[/red]"
+                f"[red]La veille vocale est déjà active (PID {running_pid}).[/red]"
             )
             raise SystemExit(1)
+        # A stale file (from a reboot or a crash) must not block the start.
+        try:
+            _PID_FILE.unlink()
+        except OSError:
+            pass
 
     _configure_logging(Path(log_file))
     logger.info("Wake daemon starting (wake word: %s)", wake_word)
 
-    from openjarvis.speech.wake_word import WakeConfig, WakeEvent, WakeWordDaemon
+    from openjarvis.speech.wake_word import (
+        WakeConfig,
+        WakeEvent,
+        WakeWordDaemon,
+        process_create_time,
+        write_daemon_identity,
+    )
 
     config = WakeConfig(
         wake_token=wake_word.strip().lower() or "jarvis",
@@ -184,7 +177,7 @@ def wake(
             pass
 
     _PID_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    write_daemon_identity(_PID_FILE, os.getpid(), process_create_time(os.getpid()))
     try:
         console.print(
             f"[bold cyan]Veille vocale active[/bold cyan] — dites "
