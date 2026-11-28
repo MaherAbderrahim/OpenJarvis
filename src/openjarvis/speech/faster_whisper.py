@@ -37,6 +37,29 @@ _VAD_PARAMETERS = {
     "speech_pad_ms": 300,
 }
 
+# Guards against the hallucinations Whisper produces on a clip that holds
+# nothing but noise. They are the same values the library uses when it
+# drops a segment on its own.
+_NO_SPEECH_PROB = 0.6
+_LOG_PROB_THRESHOLD = -0.6
+
+
+def _plausible_segments(segments: list) -> list:
+    """Drop the segments the model itself considers to be non-speech."""
+    kept = []
+    for segment in segments:
+        no_speech = getattr(segment, "no_speech_prob", None)
+        if no_speech is None:
+            kept.append(segment)
+            continue
+        if no_speech <= _NO_SPEECH_PROB:
+            kept.append(segment)
+            continue
+        logprob = getattr(segment, "avg_logprob", None)
+        if logprob is not None and logprob > _LOG_PROB_THRESHOLD:
+            kept.append(segment)
+    return kept
+
 
 @SpeechRegistry.register("faster-whisper")
 class FasterWhisperBackend(SpeechBackend):
@@ -178,6 +201,16 @@ class FasterWhisperBackend(SpeechBackend):
                         text, segments_list, info = self._run_model(
                             model, tmp.name, raw_kwargs
                         )
+                        if text:
+                            # The filter is off, so the model may invent a
+                            # sentence out of the background noise. Its own
+                            # confidence says which segments are real.
+                            kept = _plausible_segments(segments_list)
+                            if len(kept) != len(segments_list):
+                                segments_list = kept
+                                text = "".join(
+                                    seg.text for seg in segments_list
+                                ).strip()
                 else:
                     text, segments_list, info = self._run_model(model, tmp.name, kwargs)
             finally:

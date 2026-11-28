@@ -246,7 +246,7 @@ def test_faster_whisper_retries_without_vad_when_filter_empties_the_clip():
         calls.append(vad_filter)
         if vad_filter:
             return ([], info)
-        segment = MagicMock(text=" OK Jarvis", start=0.0, end=1.0)
+        segment = MagicMock(text=" OK Jarvis", start=0.0, end=1.0, no_speech_prob=0.05)
         return ([segment], info)
 
     model.transcribe = transcribe
@@ -256,6 +256,39 @@ def test_faster_whisper_retries_without_vad_when_filter_empties_the_clip():
 
     assert calls == [True, False]
     assert result.text == "OK Jarvis"
+
+
+def test_faster_whisper_drops_hallucinations_on_a_silent_clip():
+    """Without the filter, the model invents sentences out of noise."""
+    model = _mock_model()
+    info = MagicMock(language="fr", language_probability=0.9, duration=1.0)
+
+    def transcribe(
+        path,
+        *,
+        hotwords=None,
+        vad_filter=False,
+        vad_parameters=None,
+        no_speech_threshold=None,
+    ):
+        if vad_filter:
+            return ([], info)
+        segment = MagicMock(
+            text=" et le nombre de personnes",
+            start=0.0,
+            end=1.0,
+            no_speech_prob=0.97,
+            avg_logprob=-1.4,
+        )
+        return ([segment], info)
+
+    model.transcribe = transcribe
+    with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
+        backend = FasterWhisperBackend(model_size="base", device="cpu")
+        result = backend.transcribe(b"audio", hotwords="jarvis")
+
+    assert result.text == ""
+    assert result.segments == []
 
 
 def test_faster_whisper_older_model_accepts_audio_without_unsupported_hint():

@@ -86,7 +86,7 @@ _ACCENTS = str.maketrans(
     "aaaaaaeeeeiiiiooooouuuuyyc",
 )
 
-_NON_WORD = re.compile(r"[^a-z0-9\s]")
+_NON_WORD = re.compile(r"[^a-z0-9\s']")
 
 
 class WakeState(str, Enum):
@@ -109,8 +109,34 @@ class WakeEvent:
 def normalize_speech(text: str) -> List[str]:
     """Return the lower-cased, accent-free word list of *text*."""
     lowered = (text or "").lower().translate(_ACCENTS)
-    cleaned = _NON_WORD.sub(" ", lowered)
+    cleaned = _NON_WORD.sub(" ", lowered).replace("'", " ")
     return [word for word in cleaned.split() if word]
+
+
+def joined_speech(text: str) -> List[str]:
+    """Return the word list of *text* with French elisions kept together.
+
+    "j'arvie" becomes "jarvie" and not "j arvie", so the wake word
+    survives a transcription that glues an apostrophe to it.
+    """
+    lowered = (text or "").lower().translate(_ACCENTS)
+    cleaned = _NON_WORD.sub(" ", lowered).replace("'", "")
+    return [word for word in cleaned.split() if word]
+
+
+def _is_fillerish(token: str) -> bool:
+    """Whether *token* carries no intent.
+
+    A filler written without its elision — "cest" for "c'est" — is a
+    filler too.
+    """
+    if token in _FILLERS:
+        return True
+    if len(token) > 2:
+        for cut in range(1, len(token)):
+            if token[:cut] in _FILLERS and token[cut:] in _FILLERS:
+                return True
+    return False
 
 
 def _matches_wake_token(token: str, wake_token: str) -> bool:
@@ -132,7 +158,7 @@ def _matches_wake_token(token: str, wake_token: str) -> bool:
 
 def strip_fillers(tokens: List[str]) -> List[str]:
     """Remove filler words from a token list."""
-    return [token for token in tokens if token not in _FILLERS]
+    return [token for token in tokens if not _is_fillerish(token)]
 
 
 def is_wake_phrase(text: str, wake_token: str = "jarvis") -> bool:
@@ -142,7 +168,7 @@ def is_wake_phrase(text: str, wake_token: str = "jarvis") -> bool:
     short prefix (« OK Jarvis »). A long sentence that merely mentions
     Jarvis mid-way does not trigger it.
     """
-    tokens = normalize_speech(text)
+    tokens = joined_speech(text)
     if wake_token not in tokens:
         index = next(
             (
@@ -166,7 +192,7 @@ def is_wake_phrase(text: str, wake_token: str = "jarvis") -> bool:
 
 def is_stop_phrase(text: str, wake_token: str = "jarvis") -> bool:
     """Whether *text* is *only* a wake phrase — the command terminator."""
-    tokens = strip_fillers(normalize_speech(text))
+    tokens = strip_fillers(joined_speech(text))
     return len(tokens) == 1 and _matches_wake_token(tokens[0], wake_token)
 
 
@@ -405,6 +431,7 @@ class WakeConfig:
     energy_multiplier: float = 2.0
     energy_threshold: float = 40.0
     language: str = ""
+    model_size: str = ""
 
 
 class WakeWordDaemon:
@@ -449,12 +476,32 @@ class WakeWordDaemon:
 
     # -- backends ----------------------------------------------------------
 
+    def _create_stt(self, config, fallback):
+        """Build the speech-to-text backend the daemon transcribes with.
+
+        The wake word is a proper noun heard through a noisy laptop
+        microphone, which is a harder job than transcribing a clean file.
+        The daemon therefore gets its own model — a larger one than the
+        server uses — when one is configured.
+        """
+        if self.config.model_size:
+            backend = config.speech.backend
+            if backend in ("auto", "faster-whisper"):
+                from openjarvis.speech.faster_whisper import FasterWhisperBackend
+
+                return FasterWhisperBackend(
+                    model_size=self.config.model_size,
+                    device=config.speech.device,
+                    compute_type=config.speech.compute_type,
+                )
+        return fallback(config)
+
     def _prepare_backends(self) -> None:
         from openjarvis.core.config import load_config
         from openjarvis.speech._discovery import get_speech_backend
 
         config = load_config()
-        self._stt = get_speech_backend(config)
+        self._stt = self._create_stt(config, get_speech_backend)
         if self._stt is None:
             raise RuntimeError(
                 "No speech-to-text backend available. "

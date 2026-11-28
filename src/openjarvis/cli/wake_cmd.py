@@ -22,10 +22,20 @@ _LOG_FILE = Path(DEFAULT_CONFIG_DIR) / "wake.log"
 
 def _configure_logging(log_path: Path) -> None:
     """Send the daemon's log to *log_path* (and keep INFO on stderr)."""
+    from openjarvis.security.credential_stripper import CredentialStripper
+
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    stripper = CredentialStripper()
+
+    class _Sanitizing(logging.Formatter):
+        """Formatter that redacts credentials from log messages."""
+
+        def format(self, record: logging.LogRecord) -> str:
+            return stripper.strip(super().format(record))
+
     handler = logging.FileHandler(log_path, encoding="utf-8")
     handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+        _Sanitizing("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     )
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -33,6 +43,11 @@ def _configure_logging(log_path: Path) -> None:
     console = logging.StreamHandler(sys.stderr)
     console.setFormatter(logging.Formatter("%(levelname)-7s %(message)s"))
     root.addHandler(console)
+
+    # The CLI lowers the "openjarvis" logger to WARNING, which silently
+    # drops every message the daemon and the speech backends emit — the
+    # wake word would then be impossible to diagnose.
+    logging.getLogger("openjarvis").setLevel(logging.INFO)
 
 
 def _running_daemon() -> tuple[bool, int]:
@@ -94,6 +109,15 @@ def _running_daemon() -> tuple[bool, int]:
     help="RMS seuil au-dessus duquel le micro capte la parole.",
 )
 @click.option(
+    "--model",
+    default="small",
+    show_default=True,
+    help=(
+        "Taille du modele de transcription utilise par la veille "
+        "(base, small, medium). 'auto' pour celui de la configuration."
+    ),
+)
+@click.option(
     "--log-file",
     default=str(_LOG_FILE),
     show_default=True,
@@ -112,6 +136,7 @@ def wake(
     no_speak: bool,
     language: str,
     energy: float,
+    model: str,
     log_file: str,
     force: bool,
 ) -> None:
@@ -153,10 +178,12 @@ def wake(
         # wake word.
         language="" if language.strip().lower() == "auto" else language.strip(),
         energy_threshold=energy,
+        model_size="" if model.strip().lower() == "auto" else model.strip(),
     )
 
     def report(event: WakeEvent) -> None:
         stamp = time.strftime("%H:%M:%S")
+        logger.info("event %s %s %s", event.kind, event.text, event.detail)
         if event.kind == "wake":
             console.print(f"[cyan]{stamp} — wake word détectée[/cyan]")
         elif event.kind == "command":

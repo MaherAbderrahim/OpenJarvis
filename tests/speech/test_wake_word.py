@@ -14,6 +14,7 @@ from openjarvis.speech.wake_word import (
     frames_to_wav,
     is_stop_phrase,
     is_wake_phrase,
+    joined_speech,
     normalize_frames,
     normalize_speech,
     pcm_amplitude,
@@ -95,6 +96,15 @@ def test_normalize_removes_accents_and_punctuation():
         "ce",
         "pas",
     ]
+
+
+def test_normalize_keeps_french_elisions_together():
+    """An apostrophe must not split the wake word in two."""
+    assert joined_speech("j'arvie") == ["jarvie"]
+    assert joined_speech("C'est l'astronaute") == ["cest", "lastronaute"]
+    assert is_wake_phrase("Ok, j'arvie")
+    assert is_wake_phrase("OK Jervis")
+    assert is_wake_phrase("ok charvis")
 
 
 def test_strip_fillers():
