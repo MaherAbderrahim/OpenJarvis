@@ -134,6 +134,33 @@ voice_id = "windows:Microsoft Julie"
 voice_speed = 1.0
 ```
 
+### 5.1 bis Où changer la voix (en 10 secondes)
+
+Il y a **deux endroits**, et ils font la même chose :
+
+| Où | Comment |
+|---|---|
+| **Dans le chat** | Bouton **🔊 + nom de la voix** à gauche du micro, en bas de la fenêtre de discussion. Ouvrez-le, cochez « Français uniquement », cliquez une voix : c'est appliqué immédiatement. |
+| **Console → onglet « Voix »** | <http://127.0.0.1:5173/console> → onglet **Voix**. Plus complet : aperçu audio, vitesse, filtre par genre et par moteur. |
+
+Le choix est **immédiat** : il s'applique à la prochaine réponse du chat
+**et** à la voix du daemon de veille, sans redémarrer Jarvis. Les 20 voix
+françaises sont listées dans le catalogue ; `windows` (Julie, Paul,
+Hortense), `kokoro` (Dora, Alex, Santa) et `edge` (13 voix) sont
+disponibles.
+
+En ligne de commande :
+
+```powershell
+# Choisir la voix (identifiant préfixé = voix + moteur)
+curl -X PUT http://127.0.0.1:8000/v1/speech/tts/voice `
+  -H "Content-Type: application/json" `
+  -d '{"voice_id":"windows:Microsoft Paul","speed":1.0}'
+```
+
+> ⚠️ Les voix `edge` sont **cloud** : le texte est envoyé à Microsoft. Les
+> voix `windows` et `kokoro` sont locales et ne quittent jamais la machine.
+
 ### 5.2 Les moteurs
 
 | Moteur | Voix | Caractère | Exécution |
@@ -220,11 +247,29 @@ Veille vocale active — dites « OK jarvis », puis votre commande, puis « OK 
 
 1. **« OK Jarvis »** (aussi « Hey/Salut Jarvis ») → le daemon dit « Je vous écoute ».
 2. Vous dictez votre commande.
-3. **Un second « OK Jarvis »** → la commande part vers l'agent.
+3. **Un second « OK Jarvis »** → la commande part vers l'agent, qui dit
+   « Je m'en occupe » puis travaille.
 4. L'agent utilise les outils (y compris Google Workspace) et **la réponse est dite à voix haute**.
 5. **5 minutes de silence** → la commande en cours est abandonnée, le daemon se rendort.
 
-### 6.3 Options
+### 6.3 Interrompre Jarvis en plein milieu
+
+**Dites « OK Jarvis » pendant qu'il parle : la réponse s'arrête net** (la
+coupe prend une trentaine de millisecondes) et une nouvelle dictée
+commence.
+
+Cela fonctionne dans les deux sens :
+
+- pendant la **lecture** de la réponse → la voix se tait ;
+- pendant que l'**agent réfléchit** → la réponse en préparation est
+  abandonnée, elle ne sera pas dite.
+
+Le daemon continue d'écouter le micro pendant qu'il parle et qu'il
+réfléchit : c'est ce qui rend l'interruption possible. Pour la même
+raison, la voix de l'assistant entendue par le micro est reconnue comme
+un écho et ne réveille pas le daemon.
+
+### 6.4 Options
 
 | Option | Défaut | Rôle |
 |---|---|---|
@@ -236,6 +281,7 @@ Veille vocale active — dites « OK jarvis », puis votre commande, puis « OK 
 | `--model TEXT` | `small` | Modèle faster-whisper du daemon (`base`, `small`, `medium`). |
 | `--no-exec` | — | Transcrit sans exécuter l'agent (pour tester). |
 | `--no-speak` | — | N'annoncer pas les réponses. |
+| `--no-ack` | — | Ne pas dire « Je m'en occupe » avant la réponse. |
 | `--log-file PATH` | `~/.openjarvis/wake.log` | Journal du daemon. |
 
 Un fichier `~/.openjarvis/wake.pid` empêche deux daemons de tourner en
@@ -246,7 +292,10 @@ est donc **remontée en volume** avant la transcription, et un filtre de
 silence décide de ce qui est réellement de la parole. Sans ce filtre,
 Whisper inventerait des phrases à partir du bruit de fond.
 
-### 6.4 Limitations connues
+La voix du daemon est **relue à chaque réponse** : une voix choisie dans
+la Console s'applique donc à la veille vocale sans redémarrer le daemon.
+
+### 6.5 Limitations connues
 
 - Le daemon **garde le micro ouvert** : le test micro de la Console peut se
   concurrencer à lui.

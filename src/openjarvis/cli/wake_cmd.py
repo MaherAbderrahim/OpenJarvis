@@ -109,6 +109,11 @@ def _running_daemon() -> tuple[bool, int]:
     help="RMS seuil au-dessus duquel le micro capte la parole.",
 )
 @click.option(
+    "--no-ack",
+    is_flag=True,
+    help="Ne pas annoncer la prise en charge de la commande.",
+)
+@click.option(
     "--model",
     default="small",
     show_default=True,
@@ -134,6 +139,7 @@ def wake(
     silence: float,
     no_exec: bool,
     no_speak: bool,
+    no_ack: bool,
     language: str,
     energy: float,
     model: str,
@@ -173,6 +179,7 @@ def wake(
         listen_timeout_seconds=timeout,
         execute=not no_exec,
         speak=not no_speak,
+        acknowledge=not no_ack,
         # "auto" means "let Whisper decide"; on a short utterance its guess
         # is unreliable, and a French word read as English never matches the
         # wake word.

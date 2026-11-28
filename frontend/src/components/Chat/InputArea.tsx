@@ -12,6 +12,7 @@ import {
   resolveChatEngine,
 } from '../../lib/chat-telemetry';
 import { MicButton } from './MicButton';
+import { VoicePicker } from './VoicePicker';
 import { useSpeech } from '../../hooks/useSpeech';
 import type {
   ChatMessage,
@@ -617,6 +618,7 @@ export function InputArea() {
           </button>
         ) : (
           <div className="flex items-center gap-1">
+            <VoicePicker />
             <MicButton
               state={speechState}
               onClick={handleMicClick}

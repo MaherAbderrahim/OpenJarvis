@@ -1116,7 +1116,18 @@ async def _resolve_tts_backend(request: Request):
 
                 config = load_config()
 
-            preferred, _, _ = voice_preferences(config)
+            # The file wins over the in-memory configuration: it is the
+            # source of truth for the selected voice.
+            file_backend, file_voice, _ = _file_speech_settings()
+            if file_voice:
+                from openjarvis.speech.voice_catalog import split_voice_id
+
+                prefix, bare = split_voice_id(file_voice)
+                preferred = prefix or file_backend
+                if not prefix:
+                    preferred = file_backend
+            else:
+                preferred, _, _ = voice_preferences(config)
             return get_tts_backend(preferred)
 
         task = asyncio.create_task(asyncio.to_thread(discover))
@@ -1177,6 +1188,35 @@ async def _voice_catalog(request: Request, *, max_age: float = 300.0):
     return entries
 
 
+def _file_speech_settings() -> tuple[str, str, float]:
+    """Read the voice settings straight from ``config.toml``.
+
+    The file is the single source of truth: the API and the wake daemon
+    must never disagree about which voice is speaking. The in-memory
+    configuration can be older than the file — the daemon rewrites it
+    through this very endpoint.
+    """
+    import os
+    from pathlib import Path
+
+    from openjarvis.core.config import DEFAULT_CONFIG_DIR
+
+    path = Path(os.environ.get("OPENJARVIS_CONFIG", DEFAULT_CONFIG_DIR / "config.toml"))
+    backend = ""
+    voice_id = ""
+    speed = 1.0
+    try:
+        import tomlkit
+
+        section = tomlkit.parse(path.read_text(encoding="utf-8")).get("speech") or {}
+        backend = str(section.get("tts_backend", "") or "")
+        voice_id = str(section.get("voice_id", "") or "")
+        speed = float(section.get("voice_speed", 1.0) or 1.0)
+    except Exception:  # noqa: BLE001 — a missing or broken file is not fatal
+        logger.debug("Could not read the voice settings from %s", path, exc_info=True)
+    return backend, voice_id, speed
+
+
 def _tts_voice_and_speed(request: Request, backend) -> tuple[str, float]:
     """Resolve the voice ID and speed to use with *backend*.
 
@@ -1185,12 +1225,25 @@ def _tts_voice_and_speed(request: Request, backend) -> tuple[str, float]:
     fallback backend's own default is used.
     """
     from openjarvis.speech._tts_discovery import default_voice_for, voice_preferences
+    from openjarvis.speech.voice_catalog import split_voice_id
 
     config = getattr(request.app.state, "config", None)
     if config is None:
         return "", 1.0
 
-    preferred, voice_id, speed = voice_preferences(config)
+    configured_backend, configured_voice, configured_speed = _file_speech_settings()
+    if configured_voice or configured_backend:
+        preferred, voice_id, speed = (
+            configured_backend,
+            configured_voice,
+            configured_speed,
+        )
+        prefix, bare = split_voice_id(voice_id)
+        if prefix:
+            preferred, voice_id = prefix, bare
+    else:
+        preferred, voice_id, speed = voice_preferences(config)
+
     active = getattr(backend, "backend_id", "")
     if active and active != preferred:
         voice_id = default_voice_for(active)
@@ -1385,6 +1438,11 @@ async def tts_set_voice(request: Request, body: TtsVoiceRequest):
         )
 
     current_voice, current_speed = _tts_voice_and_speed(request, target)
+    if body.speed is None:
+        # Without an explicit speed, keep the one written in the file: the
+        # in-memory configuration may be older and would silently change it.
+        _, _, file_speed = _file_speech_settings()
+        current_speed = file_speed or current_speed
     new_speed = float(body.speed) if body.speed is not None else float(current_speed)
     new_speed = max(0.5, min(new_speed, 2.0))
 

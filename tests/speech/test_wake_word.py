@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import struct
+import threading
+import time
 
 import pytest
 
 from openjarvis.speech.wake_word import (
+    SpeechPlayer,
     UtteranceSegmenter,
     WakeConfig,
     WakeState,
@@ -202,14 +205,20 @@ class _FakeDaemon(WakeWordDaemon):
     """Daemon with the microphone and the models replaced by stubs."""
 
     def __init__(self, **kwargs):
-        super().__init__(WakeConfig(speak=False, execute=False, **kwargs))
+        kwargs.setdefault("speak", False)
+        kwargs.setdefault("execute", False)
+        super().__init__(WakeConfig(**kwargs))
         self.events = []
+        self.spoken = []
 
     def _prepare_backends(self) -> None:  # pragma: no cover - stub
         self._stt = object()
 
     def _emit(self, event):
         self.events.append(event)
+
+    def _speak(self, text):  # pragma: no cover - stub
+        self.spoken.append(text)
 
 
 def test_daemon_wake_then_command_then_stop():
@@ -262,3 +271,115 @@ def test_parse_answer_from_cli_json():
     assert WakeWordDaemon._parse_answer('{"content": "Bonjour"}') == "Bonjour"
     assert WakeWordDaemon._parse_answer('noise\n{"answer": "Salut"}') == "Salut"
     assert WakeWordDaemon._parse_answer("") == ""
+
+
+# --- interrupting the assistant ---------------------------------------------
+
+
+class _RecordingPlayer(SpeechPlayer):
+    """A player that only records what happens to it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancels = 0
+
+    def cancel(self) -> None:
+        self.cancels += 1
+        super().cancel()
+
+    def set_spoken(self, text: str) -> None:
+        self._spoken = text
+
+
+def _talking_daemon() -> tuple[_FakeDaemon, _RecordingPlayer]:
+    daemon = _FakeDaemon()
+    player = _RecordingPlayer()
+    daemon._player = player
+    return daemon, player
+
+
+def test_wake_word_interrupts_the_answer():
+    """Saying « OK Jarvis » while Jarvis talks cuts it short."""
+    daemon, player = _talking_daemon()
+    player.set_spoken("Voici le détail de votre demande")
+
+    daemon._handle_text("OK Jarvis")
+
+    assert player.cancels == 1
+    assert daemon.state is WakeState.LISTENING
+
+
+def test_the_daemon_ignores_its_own_voice():
+    """The microphone hears the speakers: that echo must not wake it."""
+    daemon, player = _talking_daemon()
+    player.set_spoken("Ok jarvis, je m'en occupe")
+
+    daemon._handle_text("ok jarvis")
+
+    assert daemon.state is WakeState.IDLE
+    assert daemon.events == []
+
+
+def test_wake_word_cancels_the_answer_of_a_running_agent():
+    """A wake word during the thinking time drops the pending answer."""
+    daemon = _FakeDaemon()
+    daemon._state = WakeState.THINKING
+    daemon._agent_generation = 3
+
+    daemon._handle_text("OK Jarvis")
+
+    assert daemon._agent_generation == 4
+    assert daemon.state is WakeState.LISTENING
+
+
+def test_the_agent_does_not_block_the_daemon():
+    """The daemon keeps listening while the agent works."""
+    release = threading.Event()
+
+    class _SlowDaemon(_FakeDaemon):
+        def _run_agent(self, command):
+            release.wait(10)
+            return "La réponse"
+
+    daemon = _SlowDaemon(execute=True)
+    daemon._handle_text("OK Jarvis")
+    daemon._handle_text("quelle heure est-il")
+    daemon._handle_text("ok jarvis")
+    assert daemon.state is WakeState.THINKING
+
+    # The daemon still reacts while the agent is working.
+    daemon._handle_text("OK Jarvis")
+    assert daemon.state is WakeState.LISTENING
+
+    release.set()
+    time.sleep(0.2)
+    assert "La réponse" not in daemon.spoken
+
+
+# --- the voice follows the configuration ------------------------------------
+
+
+def test_the_daemon_follows_the_voice_configuration(monkeypatch):
+    """A voice chosen in the Console applies to the next answer."""
+    import openjarvis.core.config as config_module
+    import openjarvis.speech._tts_discovery as discovery
+
+    class _Backend:
+        backend_id = "windows"
+
+    state = {"voice": "Microsoft Julie"}
+    monkeypatch.setattr(config_module, "load_config", lambda: object())
+    monkeypatch.setattr(
+        discovery,
+        "voice_preferences",
+        lambda config: ("windows", state["voice"], 1.0),
+    )
+    monkeypatch.setattr(discovery, "get_tts_backend", lambda name: _Backend())
+
+    daemon = _FakeDaemon()
+    _, kwargs = daemon._resolve_tts()
+    assert kwargs["voice_id"] == "Microsoft Julie"
+
+    state["voice"] = "Microsoft Aria"
+    _, kwargs = daemon._resolve_tts()
+    assert kwargs["voice_id"] == "Microsoft Aria"

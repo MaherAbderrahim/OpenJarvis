@@ -17,6 +17,7 @@ TTS backend.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
@@ -281,6 +282,181 @@ def frames_to_wav(frames: List[bytes], sample_rate: int = _SAMPLE_RATE) -> bytes
     return buf.getvalue()
 
 
+def _decode_audio(audio: bytes, sample_rate: int):
+    """Return the samples of *audio* and the rate they must be played at."""
+    import numpy as np
+    import soundfile as sf
+
+    buf = io.BytesIO(audio)
+    try:
+        data, rate = sf.read(buf, dtype="float32")
+    except Exception:
+        import struct
+
+        count = len(audio) // 2
+        data = (
+            np.array(struct.unpack(f"{count}h", audio[: count * 2]), dtype="float32")
+            / 32768.0
+        )
+        rate = sample_rate
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    return data, rate
+
+
+class SpeechPlayer:
+    """Speak the answers without blocking the daemon, and cut them short.
+
+    The daemon has to keep hearing the microphone while it talks: the wake
+    word is what interrupts an answer, and it is also the echo of the
+    assistant's own voice coming back through the speakers.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._spoken = ""
+        self._thread: Optional[threading.Thread] = None
+        self._stream: object | None = None
+
+    # -- state -------------------------------------------------------------
+
+    @property
+    def spoken_text(self) -> str:
+        """The text being spoken right now, empty when silent."""
+        return self._spoken
+
+    def is_echo(self, text: str) -> bool:
+        """Whether *text* is the assistant's own voice coming back.
+
+        The microphone picks up the speakers. Without this check the daemon
+        would wake itself on its own answers.
+        """
+        spoken = self._spoken
+        if not spoken:
+            return False
+        known = set(joined_speech(spoken))
+        tokens = [token for token in joined_speech(text) if not _is_fillerish(token)]
+        if not tokens:
+            return False
+        return all(token in known for token in tokens)
+
+    # -- playback ----------------------------------------------------------
+
+    def cancel(self) -> None:
+        """Cut the current playback short."""
+        with self._lock:
+            self._generation += 1
+            self._spoken = ""
+            stream = self._stream
+            self._stream = None
+            thread = self._thread
+        if stream is not None:
+            # abort() drops the pending samples at once; stop() would wait
+            # for them, and the answer would keep talking for a while.
+            with contextlib.suppress(Exception):
+                stream.abort()  # type: ignore[attr-defined]
+        if thread is not None and thread.is_alive():
+            # Waiting for the playback thread keeps the audio stack from
+            # being torn down while it is still writing.
+            thread.join(timeout=2.0)
+
+    def speak(self, synth: Callable[[], Tuple[bytes, int]], text: str = "") -> None:
+        """Speak the audio returned by *synth*, replacing anything playing."""
+        with self._lock:
+            self._generation += 1
+            generation = self._generation
+            self._spoken = text
+        thread = threading.Thread(
+            target=self._run,
+            args=(synth, generation),
+            name="wake-speaker",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+
+    def _cancelled(self, generation: int) -> bool:
+        with self._lock:
+            return generation != self._generation
+
+    def _run(self, synth: Callable[[], Tuple[bytes, int]], generation: int) -> None:
+        try:
+            audio, sample_rate = synth()
+        except Exception:  # noqa: BLE001 — audio is best effort
+            logger.exception("Could not synthesize the answer")
+            return
+        if self._cancelled(generation):
+            return
+        try:
+            self._play(audio, sample_rate, generation)
+        except Exception:  # noqa: BLE001
+            if not self._cancelled(generation):
+                logger.exception("Could not play the answer")
+        finally:
+            with self._lock:
+                if generation == self._generation:
+                    self._spoken = ""
+                    self._stream = None
+
+    def _play(self, audio: bytes, sample_rate: int, generation: int) -> None:
+        import sounddevice as sd
+
+        data, rate = _decode_audio(audio, sample_rate)
+        if len(data) == 0:
+            return
+
+        finished = threading.Event()
+        position = {"offset": 0}
+
+        def callback(outdata, frames, time_info, status):  # noqa: ANN001
+            start = position["offset"]
+            end = start + frames
+            if start >= len(data):
+                finished.set()
+                raise sd.CallbackStop
+            chunk = data[start:end]
+            outdata[: len(chunk)] = chunk
+            position["offset"] = end
+            if end >= len(data):
+                finished.set()
+                raise sd.CallbackStop
+
+        # A callback-driven stream never blocks the writer: the audio is
+        # pulled by the sound card, so an interruption is immediate.
+        stream = sd.OutputStream(
+            samplerate=rate,
+            channels=1,
+            dtype="float32",
+            callback=callback,
+        )
+        with self._lock:
+            if generation != self._generation:
+                return
+            self._stream = stream
+        try:
+            stream.start()
+            logger.debug("playback started (%.1f s)", len(data) / rate)
+            while not finished.wait(0.02):
+                if self._cancelled(generation):
+                    logger.debug("playback interrupted")
+                    break
+        except Exception:  # noqa: BLE001 — a cancelled playback raises here
+            if not self._cancelled(generation):
+                raise
+        finally:
+            if self._cancelled(generation):
+                with contextlib.suppress(Exception):
+                    stream.abort()
+            else:
+                # stop() lets the last samples out before closing.
+                with contextlib.suppress(Exception):
+                    stream.stop()
+            with contextlib.suppress(Exception):
+                stream.close()
+            logger.debug("playback closed")
+
+
 class UtteranceSegmenter:
     """Split the microphone stream into utterances using energy.
 
@@ -428,6 +604,7 @@ class WakeConfig:
     agent_timeout_seconds: float = 300.0
     execute: bool = True
     speak: bool = True
+    acknowledge: bool = True
     energy_multiplier: float = 2.0
     energy_threshold: float = 30.0
     language: str = ""
@@ -453,6 +630,11 @@ class WakeWordDaemon:
         self._stt: object | None = None
         self._tts: object | None = None
         self._tts_kwargs: dict = {}
+        self._tts_key: Optional[tuple] = None
+        self._player = SpeechPlayer()
+        # Bumped whenever a pending answer must be dropped: the agent
+        # keeps working, but its result is no longer spoken.
+        self._agent_generation = 0
 
     # -- public API --------------------------------------------------------
 
@@ -464,6 +646,8 @@ class WakeWordDaemon:
     def stop(self) -> None:
         """Ask the daemon to leave its loop."""
         self._stop.set()
+        self._player.cancel()
+        self._cancel_agent()
 
     def run(self) -> None:
         """Run the daemon until :meth:`stop` is called."""
@@ -510,16 +694,48 @@ class WakeWordDaemon:
         if not self.config.execute and not self.config.speak:
             return
 
+        self._resolve_tts()
+
+    def _resolve_tts(self) -> tuple[object | None, dict]:
+        """Return the voice backend to speak with, following the settings.
+
+        The configuration is read again for every answer: a voice chosen
+        in the Console applies to the next answer, without restarting the
+        daemon. The backend is only rebuilt when the selection actually
+        changed, because loading a local model is expensive.
+        """
+        from openjarvis.core.config import load_config
         from openjarvis.speech._tts_discovery import get_tts_backend, voice_preferences
 
+        try:
+            load_config.cache_clear()
+        except AttributeError:  # pragma: no cover — the cache is optional
+            pass
+        config = load_config()
         preferred, voice_id, speed = voice_preferences(config)
-        self._tts = get_tts_backend(preferred)
-        if self._tts is not None:
-            kwargs: dict = {"speed": speed, "output_format": "wav"}
-            active = getattr(self._tts, "backend_id", "")
-            if voice_id and active == preferred:
-                kwargs["voice_id"] = voice_id
-            self._tts_kwargs = kwargs
+        key = (preferred, voice_id, round(speed, 3))
+        if key == self._tts_key and self._tts is not None:
+            return self._tts, self._tts_kwargs
+
+        backend = get_tts_backend(preferred)
+        if backend is None:
+            # Keep the voice that works rather than going silent.
+            return self._tts, self._tts_kwargs
+
+        kwargs: dict = {"speed": speed, "output_format": "wav"}
+        active = getattr(backend, "backend_id", "")
+        if voice_id and active == preferred:
+            kwargs["voice_id"] = voice_id
+        self._tts = backend
+        self._tts_kwargs = kwargs
+        self._tts_key = key
+        logger.info(
+            "Voice: %s (%s, x%.2f)",
+            kwargs.get("voice_id", "default"),
+            preferred,
+            speed,
+        )
+        return backend, kwargs
 
     def _transcribe(self, audio: bytes) -> str:
         if self._stt is None:
@@ -597,8 +813,26 @@ class WakeWordDaemon:
             self._handle_text(text)
 
     def _handle_text(self, text: str) -> None:
-        if self._state is WakeState.IDLE:
+        if self._state is WakeState.THINKING:
+            # The agent is working. A wake word abandons its answer and
+            # starts a new request; anything else is noise for now.
             if is_wake_phrase(text, self.config.wake_token):
+                self._cancel_agent()
+                self._player.cancel()
+                self._state = WakeState.LISTENING
+                self._command = []
+                self._last_voice_activity = time.monotonic()
+                self._emit(WakeEvent("wake", text=text))
+                self._speak("Je vous écoute.")
+            return
+
+        if self._state is WakeState.IDLE:
+            if self._player.is_echo(text):
+                # The assistant hearing its own voice through the speakers.
+                return
+            if is_wake_phrase(text, self.config.wake_token):
+                # Interrupting: the answer being spoken stops right away.
+                self._player.cancel()
                 self._state = WakeState.LISTENING
                 self._command = []
                 self._last_voice_activity = time.monotonic()
@@ -635,22 +869,52 @@ class WakeWordDaemon:
     # -- execution ---------------------------------------------------------
 
     def _execute(self, command: str) -> None:
-        """Run the agent on *command* and speak the answer."""
+        """Run the agent on *command* and speak the answer.
+
+        The agent runs in the background: it can take a minute, and the
+        daemon has to keep hearing the microphone all the while — that is
+        what makes an answer interruptible.
+        """
         if not self.config.execute:
             self._emit(WakeEvent("answer", text="(exécution désactivée)"))
             return
 
         self._state = WakeState.THINKING
+        self._agent_generation += 1
+        generation = self._agent_generation
+        if self.config.acknowledge:
+            self._speak("Je m'en occupe.")
+        threading.Thread(
+            target=self._execute_worker,
+            args=(command, generation),
+            name="wake-agent",
+            daemon=True,
+        ).start()
+
+    def _cancel_agent(self) -> None:
+        """Drop the answer of the running agent, if any."""
+        self._agent_generation += 1
+
+    def _agent_cancelled(self, generation: int) -> bool:
+        return generation != self._agent_generation
+
+    def _execute_worker(self, command: str, generation: int) -> None:
         try:
             answer = self._run_agent(command)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Agent execution failed")
-            self._emit(WakeEvent("error", detail=str(exc)))
-            self._speak("Désolé, la commande a échoué.")
-            self._state = WakeState.IDLE
+            if not self._agent_cancelled(generation):
+                self._emit(WakeEvent("error", detail=str(exc)))
+                self._speak("Désolé, la commande a échoué.")
+            if self._state is WakeState.THINKING:
+                self._state = WakeState.IDLE
             return
 
-        self._state = WakeState.IDLE
+        if self._agent_cancelled(generation):
+            logger.info("Answer dropped: the request was interrupted")
+            return
+        if self._state is WakeState.THINKING:
+            self._state = WakeState.IDLE
         self._emit(WakeEvent("answer", text=answer))
         if answer:
             self._speak(answer)
@@ -715,17 +979,22 @@ class WakeWordDaemon:
     # -- output ------------------------------------------------------------
 
     def _speak(self, text: str) -> None:
+        """Say *text* without blocking the daemon.
+
+        The playback runs in its own thread so the microphone keeps being
+        listened to: the wake word interrupts an answer that is too long.
+        """
         if not self.config.speak or not text.strip():
             return
-        if self._tts is None:
+        backend, kwargs = self._resolve_tts()
+        if backend is None:
             return
-        try:
-            result = self._tts.synthesize(text, **self._tts_kwargs)
-            from openjarvis.speech.voice_io import play_wav
 
-            play_wav(result.audio, sample_rate=result.sample_rate)
-        except Exception:  # noqa: BLE001 — audio is best effort
-            logger.exception("Could not speak: %s", text[:80])
+        def synth() -> tuple[bytes, int]:
+            result = backend.synthesize(text, **kwargs)
+            return result.audio, result.sample_rate
+
+        self._player.speak(synth, text)
 
     def _emit(self, event: WakeEvent) -> None:
         if self._on_event is not None:

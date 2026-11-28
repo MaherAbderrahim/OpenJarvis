@@ -417,3 +417,48 @@ def test_voice_id_not_reused_across_backends(mock_tts_backend):
 
     # Backend is mock_tts, not the configured kokoro, so bm_george must not leak.
     assert mock_tts_backend.synthesize.call_args.kwargs["voice_id"] != "bm_george"
+
+
+def test_the_config_file_wins_over_the_stale_in_memory_config(
+    mock_tts_backend, tmp_path, monkeypatch
+):
+    """The file is the source of truth for the voice.
+
+    The daemon rewrites the voice through the API, so the in-memory
+    configuration can be older than the file. When they disagree, the
+    file wins — otherwise the chat and the wake daemon end up speaking
+    with two different voices.
+    """
+    from types import SimpleNamespace
+
+    from openjarvis.server import api_routes
+
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        '[speech]\ntts_backend = "windows"\nvoice_id = "windows:Microsoft Julie"\n'
+        "voice_speed = 1.25\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENJARVIS_CONFIG", str(config_file))
+
+    stale = SimpleNamespace(
+        speech=SimpleNamespace(
+            tts_backend="kokoro", voice_id="kokoro:pf_dora", voice_speed=1.0
+        )
+    )
+    # The backend has to be the one the file names, otherwise the voice is
+    # dropped on purpose: a voice ID does not travel between engines.
+    mock_tts_backend.backend_id = "windows"
+    client = _tts_app(mock_tts_backend, config=stale)
+
+    client.post("/v1/speech/synthesize", json={"text": "Bonjour"})
+
+    kwargs = mock_tts_backend.synthesize.call_args.kwargs
+    assert kwargs["voice_id"] == "Microsoft Julie"
+    assert kwargs["speed"] == 1.25
+
+    assert api_routes._file_speech_settings() == (
+        "windows",
+        "windows:Microsoft Julie",
+        1.25,
+    )
