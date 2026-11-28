@@ -123,6 +123,21 @@ voice = [
     "sounddevice>=0.5",  # play_wav / record_until_silence in speech/voice_io.py
     "numpy>=1.24",
 ]
+# Windows OneCore neural voices (Microsoft Julie / Paul / Hortense). The
+# OneCore set is not registered for classic SAPI5; it is reached through the
+# WinRT SpeechSynthesizer API, which needs the winsdk projection. Windows
+# only, and entirely local: no model download, no network.
+voice-windows = ["winsdk>=1.0.0b10; sys_platform == 'win32'"]
+# Microsoft Edge neural voices (~300, of which 13 are French). Cloud backend:
+# the text is sent to Microsoft. No API key, no account.
+voice-edge = ["edge-tts>=7.3"]
+# Speech-to-text plus the always-on "OK Jarvis" wake word daemon.
+voice-wake = [
+    "faster-whisper>=1.0",
+    "sounddevice>=0.5",
+    "soundfile>=0.12",
+    "numpy>=1.24",
+]
 openhands = ["openhands-sdk>=1.0; python_version >= '3.12'"]
 # Apple Foundation Models (on-device AFM 3). Needs an Apple Silicon Mac on
 # macOS 26+ with Apple Intelligence enabled. The SDK compiles Swift bindings

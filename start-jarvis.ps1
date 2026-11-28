@@ -1,0 +1,82 @@
+# Lance OpenJarvis : modele local + serveur API + interface web + veille vocale.
+# Double-cliquez sur le raccourci "Jarvis" du Bureau pour l'utiliser.
+#
+# Options :
+#   -Startup      Demarrage automatique a l'ouverture de session Windows :
+#                 n'ouvre pas de navigateur, lance la veille vocale en
+#                 arriere-plan.
+#   -NoWake       Ne lance pas la veille vocale "OK Jarvis".
+#   -NoBrowser    N'ouvre pas le navigateur.
+
+param(
+    [switch]$Startup,
+    [switch]$NoWake,
+    [switch]$NoBrowser
+)
+
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+# uv est installe par winget mais n'est pas toujours dans le PATH de la session.
+$UvDir = 'C:\Users\maher\AppData\Local\Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe'
+if (Test-Path $UvDir) {
+    $env:PATH = "$UvDir;$Root\.venv\Scripts;$env:PATH"
+}
+
+# Parametres Ollama : sans Flash Attention, le kernel FA du pilote Blackwell
+# (cudaFuncSetAttribute refuse la memoire dynamique demandee) fait tomber
+# llama-server ET corrompt le contexte CUDA du systeme. 16384 aligne la
+# fenetre de contexte d'Ollama sur celle du moteur pour eviter tout
+# rechargement du runner.
+$env:OLLAMA_FLASH_ATTENTION = '0'
+$env:OLLAMA_CONTEXT_LENGTH = '16384'
+$env:OLLAMA_KEEP_ALIVE = '10m'
+$env:OLLAMA_MAX_LOADED_MODELS = '1'
+
+$jarvis = Join-Path $Root '.venv\Scripts\jarvis.exe'
+if (-not (Test-Path $jarvis)) {
+    Write-Host "OpenJarvis n'est pas installe dans $Root" -ForegroundColor Red
+    if (-not $Startup) { Read-Host 'Appuyez sur Entree pour fermer' }
+    exit 1
+}
+
+# 1. Le moteur local doit tourner (Ollama). On le demarre s'il est absent.
+$ollamaUp = $false
+try {
+    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:11434/api/tags' -UseBasicParsing -TimeoutSec 3
+    $ollamaUp = $r.StatusCode -eq 200
+} catch {
+    $ollamaUp = $false
+}
+if (-not $ollamaUp) {
+    $ollama = Get-Command ollama -ErrorAction SilentlyContinue
+    if ($ollama) {
+        Start-Process -FilePath $ollama.Source -ArgumentList 'serve' -WindowStyle Hidden
+        Start-Sleep -Seconds 5
+    }
+}
+
+# 2. Serveur API + interface.
+$guiArgs = @('gui')
+if ($NoBrowser -or $Startup) { $guiArgs += '--no-browser' }
+Start-Process -FilePath $jarvis -ArgumentList $guiArgs -WorkingDirectory $Root
+
+# 3. Veille vocale "OK Jarvis" : ecoute en permanence, lance l'agent sur la
+#    commande dictée et repond a voix haute. Un second "OK Jarvis" clot la
+#    commande ; au-dela de 5 minutes de silence elle est abandonnee.
+if (-not $NoWake) {
+    Start-Process -FilePath $jarvis `
+        -ArgumentList 'wake' `
+        -WorkingDirectory $Root `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $env:TEMP 'jarvis-wake-out.log') `
+        -RedirectStandardError (Join-Path $env:TEMP 'jarvis-wake-err.log')
+}
+
+Write-Host 'OpenJarvis demarre : http://127.0.0.1:5173' -ForegroundColor Green
+if (-not $NoWake) {
+    Write-Host 'Veille vocale active : dites "OK Jarvis", puis votre commande, puis "OK Jarvis".' -ForegroundColor Cyan
+}
+if (-not $Startup) {
+    Read-Host 'Appuyez sur Entree pour fermer cette fenetre'
+}

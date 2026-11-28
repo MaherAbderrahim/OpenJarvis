@@ -61,7 +61,10 @@ def test_cartesia_voice_routes_back_to_cartesia_only():
     session = _session(tts_backend="cartesia", voice_id="a-cartesia-uuid")
     assert session.voice_for_backend(_Backend("cartesia"))[0] == "a-cartesia-uuid"
     # ...and must not be handed to Kokoro, which would mis-map its lang code.
-    assert session.voice_for_backend(_Backend("kokoro"))[0] == "bm_george"
+    assert (
+        session.voice_for_backend(_Backend("kokoro"))[0]
+        == _BACKEND_DEFAULT_VOICE["kokoro"]
+    )
 
 
 def test_elevenlabs_fallback_uses_george_replacement():
@@ -148,10 +151,10 @@ def test_synthesis_failure_falls_back_without_retrying_or_leaking_voice(monkeypa
     speak("First reply", Console(), session)
     speak("Second reply", Console(), session)
 
-    assert checked == ["openai_tts", "kokoro"]
+    assert checked == ["openai_tts", "windows"]
     assert spoken == [
         ("openai_tts", "nova"),
-        ("kokoro", "bm_george"),
-        ("kokoro", "bm_george"),
+        ("windows", _BACKEND_DEFAULT_VOICE["windows"]),
+        ("windows", _BACKEND_DEFAULT_VOICE["windows"]),
     ]
     assert played == [b"wav", b"wav"]

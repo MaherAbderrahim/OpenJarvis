@@ -36,6 +36,45 @@ let controller: AbortController | null = null;
 let token = 0;
 let healthProbe: Promise<void> | null = null;
 
+// Autoplay policy: a reply is spoken long after the click that sent it, so the
+// user gesture is gone by then and `new Audio().play()` is rejected with
+// "play() can only be initiated by a user gesture". An AudioContext that was
+// created and resumed *during* a gesture stays unlocked for the rest of the
+// page's life, so playing through it needs no further gesture.
+let audioContext: AudioContext | null = null;
+let contextSource: AudioBufferSourceNode | null = null;
+
+function unlockAudioContext(): void {
+  if (audioContext) {
+    if (audioContext.state === 'suspended') void audioContext.resume();
+    return;
+  }
+  try {
+    const Ctor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!Ctor) return;
+    audioContext = new Ctor();
+    void audioContext.resume();
+  } catch {
+    audioContext = null;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  // Capture phase so the context is armed even if the gesture is consumed by
+  // a component that stops propagation.
+  window.addEventListener('pointerdown', unlockAudioContext, {
+    capture: true,
+    once: true,
+  });
+  window.addEventListener('keydown', unlockAudioContext, {
+    capture: true,
+    once: true,
+  });
+}
+
 /** Only a stream ending in the active conversation may trigger autoplay. */
 export function shouldAutoplayFinishedReply(
   previousStreamingConversationId: string | null,
@@ -53,6 +92,14 @@ export function shouldAutoplayFinishedReply(
 }
 
 function teardown(): void {
+  if (contextSource) {
+    try {
+      contextSource.stop();
+    } catch {
+      // Already finished -- nothing to stop.
+    }
+    contextSource = null;
+  }
   if (audio) {
     // Detach first: clearing src re-runs the media load algorithm, which fails
     // on an empty source and dispatches an `error` event. With the handler
@@ -72,6 +119,63 @@ function teardown(): void {
     controller.abort();
     controller = null;
   }
+}
+
+/** Play *blob* through the unlocked AudioContext, or fall back to an element. */
+async function playBlob(
+  id: string,
+  blob: Blob,
+  mine: number,
+  setState: (partial: Partial<TtsStore>) => void,
+): Promise<boolean> {
+  const ctx = audioContext;
+  if (ctx && ctx.state === 'running') {
+    try {
+      const buffer = await ctx.decodeAudioData(await blob.arrayBuffer());
+      if (mine !== token) return true;
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      contextSource = source;
+      source.onended = () => {
+        if (mine !== token) return;
+        contextSource = null;
+        setState({ state: 'idle', speakingId: null });
+      };
+      source.start();
+      setState({ state: 'speaking', speakingId: id });
+      return true;
+    } catch {
+      // Decoding failed (unsupported container) -- fall through to the
+      // HTMLAudioElement path below.
+      contextSource = null;
+    }
+  }
+
+  const url = URL.createObjectURL(blob);
+  objectUrl = url;
+  const el = new Audio(url);
+  audio = el;
+
+  el.onended = () => {
+    if (mine !== token) return;
+    teardown();
+    setState({ state: 'idle', speakingId: null });
+  };
+  el.onerror = () => {
+    if (mine !== token) return;
+    teardown();
+    setState({
+      state: 'idle',
+      speakingId: null,
+      error: 'Playback failed',
+      errorId: id,
+    });
+  };
+
+  await el.play();
+  if (mine === token) setState({ state: 'speaking', speakingId: id });
+  return true;
 }
 
 export const useTtsStore = create<TtsStore>((set, get) => ({
@@ -116,24 +220,8 @@ export const useTtsStore = create<TtsStore>((set, get) => ({
       const blob = await synthesizeSpeech(trimmed, { signal: ac.signal });
       if (mine !== token) return;
 
-      const url = URL.createObjectURL(blob);
-      objectUrl = url;
-      const el = new Audio(url);
-      audio = el;
-
-      el.onended = () => {
-        if (mine !== token) return;
-        teardown();
-        set({ state: 'idle', speakingId: null });
-      };
-      el.onerror = () => {
-        if (mine !== token) return;
-        teardown();
-        set({ state: 'idle', speakingId: null, error: 'Playback failed', errorId: id });
-      };
-
-      await el.play();
-      if (mine === token) set({ state: 'speaking', speakingId: id });
+      unlockAudioContext();
+      await playBlob(id, blob, mine, set);
     } catch (err) {
       if (mine !== token) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;

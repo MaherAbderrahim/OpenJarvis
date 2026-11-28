@@ -1,0 +1,411 @@
+/* ---------------------------------------------------------------------------
+ * Apple design system — translucency, optical typography, spring motion.
+ *
+ * Layered on top of the OpenJarvis colour tokens (index.css). Every surface
+ * here is a *material*: a translucent layer that lets the content underneath
+ * keep showing through, so hierarchy comes from blur depth and shadow weight
+ * rather than from opaque boxes.
+ *
+ * Depth rules (from the Apple-design skill):
+ *   - chrome (bars, sidebars) = light material, content scrolls underneath
+ *   - cards                   = heavier material, deeper shadow
+ *   - a light surface is NEVER stacked on another light surface
+ *   - never stack a translucent surface on a translucent surface
+ * ------------------------------------------------------------------------- */
+
+:root {
+  /* Materials ------------------------------------------------------------ */
+  --ap-blur-chrome: 20px;
+  --ap-blur-card: 32px;
+  --ap-saturation: 180%;
+
+  --ap-chrome: color-mix(in srgb, var(--color-surface) 62%, transparent);
+  --ap-chrome-strong: color-mix(in srgb, var(--color-surface) 82%, transparent);
+  --ap-card: color-mix(in srgb, var(--color-surface) 72%, transparent);
+
+  /* Light catches the top edge of a material. */
+  --ap-edge-light: color-mix(in srgb, #ffffff 55%, transparent);
+  --ap-edge-dark: color-mix(in srgb, #ffffff 14%, transparent);
+
+  --ap-shadow-card:
+    0 1px 1px color-mix(in srgb, #000 4%, transparent),
+    0 8px 24px color-mix(in srgb, #000 6%, transparent);
+  --ap-shadow-raised:
+    0 2px 4px color-mix(in srgb, #000 5%, transparent),
+    0 18px 48px color-mix(in srgb, #000 10%, transparent);
+
+  /* Springs -------------------------------------------------------------- */
+  /* Motion (framer) spring params: bounce 0 = critically damped, no overshoot.
+     Bounce is reserved for momentum-driven interactions (flick / throw). */
+  --ap-spring-ui: cubic-bezier(0.32, 0.72, 0, 1);
+  --ap-press-duration: 100ms;
+}
+
+.dark {
+  --ap-chrome: color-mix(in srgb, var(--color-surface) 58%, transparent);
+  --ap-chrome-strong: color-mix(in srgb, var(--color-surface) 76%, transparent);
+  --ap-card: color-mix(in srgb, var(--color-surface) 68%, transparent);
+  --ap-edge-light: color-mix(in srgb, #ffffff 10%, transparent);
+  --ap-edge-dark: color-mix(in srgb, #000 30%, transparent);
+  --ap-shadow-card:
+    0 1px 1px color-mix(in srgb, #000 30%, transparent),
+    0 8px 24px color-mix(in srgb, #000 35%, transparent);
+  --ap-shadow-raised:
+    0 2px 4px color-mix(in srgb, #000 30%, transparent),
+    0 18px 48px color-mix(in srgb, #000 45%, transparent);
+}
+
+/* ---------------------------------------------------------------------------
+ * Materials
+ * ------------------------------------------------------------------------- */
+
+.ap-glass {
+  background: var(--ap-chrome);
+  backdrop-filter: blur(var(--ap-blur-chrome)) saturate(var(--ap-saturation));
+  -webkit-backdrop-filter: blur(var(--ap-blur-chrome)) saturate(var(--ap-saturation));
+  border: 1px solid var(--ap-edge-light);
+  box-shadow: var(--ap-shadow-card);
+}
+
+.ap-glass-strong {
+  background: var(--ap-chrome-strong);
+  backdrop-filter: blur(var(--ap-blur-card)) saturate(var(--ap-saturation));
+  -webkit-backdrop-filter: blur(var(--ap-blur-card)) saturate(var(--ap-saturation));
+  border: 1px solid var(--ap-edge-light);
+}
+
+.ap-card {
+  background: var(--ap-card);
+  backdrop-filter: blur(var(--ap-blur-card)) saturate(var(--ap-saturation));
+  -webkit-backdrop-filter: blur(var(--ap-blur-card)) saturate(var(--ap-saturation));
+  border: 1px solid var(--ap-edge-light);
+  border-radius: 18px;
+  box-shadow: var(--ap-shadow-card);
+}
+
+.ap-card-raised {
+  box-shadow: var(--ap-shadow-raised);
+}
+
+/* A modal task dims and pushes the background back. */
+.ap-scrim {
+  background: color-mix(in srgb, #000 32%, transparent);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+/* ---------------------------------------------------------------------------
+ * Typography — tracking and leading are size-specific, never one value.
+ * ------------------------------------------------------------------------- */
+
+.ap-display {
+  font-size: clamp(1.75rem, 3.4vw, 2.5rem);
+  line-height: 1.05;
+  letter-spacing: -0.022em;
+  font-weight: 600;
+  font-optical-sizing: auto;
+}
+
+.ap-title {
+  font-size: 1.25rem;
+  line-height: 1.2;
+  letter-spacing: -0.014em;
+  font-weight: 600;
+}
+
+.ap-headline {
+  font-size: 1rem;
+  line-height: 1.3;
+  letter-spacing: -0.008em;
+  font-weight: 600;
+}
+
+.ap-body {
+  font-size: 0.875rem;
+  line-height: 1.5;
+  letter-spacing: 0;
+  font-weight: 400;
+}
+
+/* Small text wants slightly positive tracking and more weight to stay legible
+   over a blurred surface. */
+.ap-caption {
+  font-size: 0.75rem;
+  line-height: 1.35;
+  letter-spacing: 0.012em;
+  font-weight: 500;
+}
+
+.ap-micro {
+  font-size: 0.6875rem;
+  line-height: 1.3;
+  letter-spacing: 0.03em;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.ap-mono {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 0.75rem;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tabular figures keep counters from jittering while they update. */
+.ap-numeric {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.015em;
+}
+
+/* ---------------------------------------------------------------------------
+ * Response — feedback lives on the press, and it is instant.
+ * ------------------------------------------------------------------------- */
+
+.ap-press {
+  transition:
+    transform var(--ap-press-duration) ease-out,
+    background-color 140ms ease-out,
+    opacity 140ms ease-out,
+    box-shadow 140ms ease-out;
+}
+
+.ap-press:active {
+  transform: scale(0.97);
+}
+
+/* Chips and small controls get a gentler press than full-size buttons. */
+.ap-press-subtle:active {
+  transform: scale(0.94);
+}
+
+/* ---------------------------------------------------------------------------
+ * Scroll edges — fade where content meets floating chrome, no hard rule.
+ * ------------------------------------------------------------------------- */
+
+.ap-fade-y {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 14px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 14px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+}
+
+.ap-fade-x {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 12px,
+    #000 calc(100% - 12px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 12px,
+    #000 calc(100% - 12px),
+    transparent 100%
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * Controls
+ * ------------------------------------------------------------------------- */
+
+.ap-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  border-radius: 10px;
+  padding: 0.4rem 0.75rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  letter-spacing: -0.004em;
+  border: 1px solid var(--ap-edge-light);
+  background: color-mix(in srgb, var(--color-surface) 55%, transparent);
+  color: var(--color-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ap-control:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-surface) 78%, transparent);
+}
+
+.ap-control:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.ap-control-primary {
+  background: var(--color-accent);
+  border-color: transparent;
+  color: var(--color-text-inverse);
+}
+
+.ap-control-primary:hover:not(:disabled) {
+  background: var(--color-accent-hover);
+}
+
+.ap-control-danger {
+  color: var(--color-error);
+  border-color: color-mix(in srgb, var(--color-error) 26%, transparent);
+  background: color-mix(in srgb, var(--color-error) 8%, transparent);
+}
+
+.ap-control-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-error) 15%, transparent);
+}
+
+.ap-field {
+  border-radius: 10px;
+  border: 1px solid var(--ap-edge-light);
+  background: color-mix(in srgb, var(--color-surface) 62%, transparent);
+  color: var(--color-text);
+  padding: 0.45rem 0.65rem;
+  font-size: 0.8125rem;
+  outline: none;
+  transition: border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+
+.ap-field:focus {
+  border-color: color-mix(in srgb, var(--color-accent) 55%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 16%, transparent);
+}
+
+.ap-field::placeholder {
+  color: var(--color-text-tertiary);
+}
+
+/* ---------------------------------------------------------------------------
+ * Status
+ * ------------------------------------------------------------------------- */
+
+.ap-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  flex: none;
+}
+
+.ap-dot-live {
+  background: var(--color-success);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-success) 55%, transparent);
+  animation: ap-pulse 2.4s ease-out infinite;
+}
+
+.ap-dot-idle {
+  background: var(--color-text-tertiary);
+}
+
+.ap-dot-warn {
+  background: var(--color-warning);
+}
+
+.ap-dot-error {
+  background: var(--color-error);
+}
+
+@keyframes ap-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-success) 50%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 7px color-mix(in srgb, var(--color-success) 0%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-success) 0%, transparent);
+  }
+}
+
+.ap-skeleton {
+  border-radius: 10px;
+  background: linear-gradient(
+    100deg,
+    color-mix(in srgb, var(--color-text) 6%, transparent) 30%,
+    color-mix(in srgb, var(--color-text) 11%, transparent) 50%,
+    color-mix(in srgb, var(--color-text) 6%, transparent) 70%
+  );
+  background-size: 220% 100%;
+  animation: ap-shimmer 1.4s linear infinite;
+}
+
+@keyframes ap-shimmer {
+  from {
+    background-position: 180% 0;
+  }
+  to {
+    background-position: -40% 0;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Reduced motion / transparency / contrast
+ *
+ * Reduced motion is not "no feedback" — it is a gentler, non-vestibular
+ * equivalent. Slides become cross-fades, springs lose their overshoot.
+ * ------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .ap-press,
+  .ap-press-subtle {
+    transition: opacity 180ms ease;
+  }
+
+  .ap-press:active,
+  .ap-press-subtle:active {
+    transform: none;
+  }
+
+  .ap-dot-live {
+    animation: none;
+  }
+
+  .ap-skeleton {
+    animation: none;
+    background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .ap-glass,
+  .ap-glass-strong,
+  .ap-card {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .ap-glass {
+    background: var(--color-surface);
+  }
+
+  .ap-glass-strong,
+  .ap-card {
+    background: var(--color-surface);
+  }
+}
+
+@media (prefers-contrast: more) {
+  .ap-glass,
+  .ap-glass-strong,
+  .ap-card {
+    background: var(--color-surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-color: var(--color-text-tertiary);
+  }
+
+  .ap-caption,
+  .ap-micro {
+    color: var(--color-text);
+  }
+}

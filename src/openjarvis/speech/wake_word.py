@@ -1,0 +1,559 @@
+"""Always-on « OK Jarvis » wake word and dictation loop.
+
+The daemon keeps the microphone open, segments speech by energy, and
+transcribes each utterance locally (faster-whisper). Two things can happen:
+
+* **idle** — an utterance that contains the wake word (« OK Jarvis »,
+  « Hey Jarvis », « Jarvis ») switches the daemon to *listening*.
+* **listening** — every utterance is appended to the pending command until a
+  second wake word closes it. The command is then handed to the agent and the
+  answer is spoken aloud. If nobody says anything for five minutes the
+  pending command is dropped and the daemon goes back to sleep.
+
+Everything runs locally: the wake word is detected by the same Whisper model
+that transcribes the command, and the answer is spoken by the configured
+TTS backend.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import wave
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, List, Optional
+
+logger = logging.getLogger(__name__)
+
+_SAMPLE_RATE = 16000
+_CHANNELS = 1
+_BLOCK = 1024
+
+# Words that carry no intent and are stripped before matching the wake word.
+_FILLERS = frozenset(
+    {
+        "euh",
+        "hum",
+        "hein",
+        "ah",
+        "oh",
+        "ok",
+        "okay",
+        "hey",
+        "yo",
+        "salut",
+        "bonjour",
+        "bonsoir",
+        "oui",
+        "ouais",
+        "ouai",
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "stop",
+        "arrete",
+        "merci",
+        "voila",
+        "c",
+        "est",
+        "ca",
+        "tout",
+        "termine",
+        "fini",
+    }
+)
+
+# Words that may precede the wake token and still count as a wake phrase.
+_WAKE_PREFIXES = frozenset(
+    {"ok", "okay", "hey", "yo", "salut", "bonjour", "euh", "hum"}
+)
+
+# Accented characters are folded to their ASCII counterpart. The text is
+# lower-cased first, so only the lowercase set is needed here.
+_ACCENTS = str.maketrans(
+    "àáâãäåèéêëìíîïòóôõöùúûüýÿç",
+    "aaaaaaeeeeiiiiooooouuuuyyc",
+)
+
+_NON_WORD = re.compile(r"[^a-z0-9\s]")
+
+
+class WakeState(str, Enum):
+    """Lifecycle of the daemon."""
+
+    IDLE = "idle"  # waiting for the wake word
+    LISTENING = "listening"  # collecting the command
+    THINKING = "thinking"  # the agent is working
+
+
+@dataclass
+class WakeEvent:
+    """Something worth reporting to the user."""
+
+    kind: str  # "wake" | "command" | "answer" | "timeout" | "error"
+    text: str = ""
+    detail: str = ""
+
+
+def normalize_speech(text: str) -> List[str]:
+    """Return the lower-cased, accent-free word list of *text*."""
+    lowered = (text or "").lower().translate(_ACCENTS)
+    cleaned = _NON_WORD.sub(" ", lowered)
+    return [word for word in cleaned.split() if word]
+
+
+def strip_fillers(tokens: List[str]) -> List[str]:
+    """Remove filler words from a token list."""
+    return [token for token in tokens if token not in _FILLERS]
+
+
+def is_wake_phrase(text: str, wake_token: str = "jarvis") -> bool:
+    """Whether *text* contains a wake phrase.
+
+    The token may open the utterance (« Jarvis, envoie un mail ») or follow a
+    short prefix (« OK Jarvis »). A long sentence that merely mentions
+    Jarvis mid-way does not trigger it.
+    """
+    tokens = normalize_speech(text)
+    if wake_token not in tokens:
+        return False
+    index = tokens.index(wake_token)
+    if index == 0:
+        return True
+    if tokens[index - 1] in _WAKE_PREFIXES:
+        return True
+    # "… Jarvis" as the whole utterance is a wake phrase too.
+    return len(tokens) <= 4
+
+
+def is_stop_phrase(text: str, wake_token: str = "jarvis") -> bool:
+    """Whether *text* is *only* a wake phrase — the command terminator."""
+    tokens = strip_fillers(normalize_speech(text))
+    return tokens == [wake_token]
+
+
+def _rms(data: bytes) -> float:
+    """RMS amplitude of 16-bit PCM bytes."""
+    import struct
+
+    count = len(data) // 2
+    if count == 0:
+        return 0.0
+    shorts = struct.unpack(f"{count}h", data[: count * 2])
+    return (sum(s * s for s in shorts) / count) ** 0.5
+
+
+def frames_to_wav(frames: List[bytes], sample_rate: int = _SAMPLE_RATE) -> bytes:
+    """Wrap raw PCM frames into a WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as handle:
+        handle.setnchannels(_CHANNELS)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(b"".join(frames))
+    return buf.getvalue()
+
+
+class UtteranceSegmenter:
+    """Split the microphone stream into utterances using energy.
+
+    A simple energy gate with an adaptive noise floor: the threshold follows
+    the quietest recent frames, so a noisy room does not make the daemon
+    deaf and a silent room does not make it hallucinate.
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = _SAMPLE_RATE,
+        silence_seconds: float = 1.3,
+        min_speech_seconds: float = 0.25,
+        max_seconds: float = 20.0,
+        noise_multiplier: float = 3.0,
+        min_threshold: float = 300.0,
+    ) -> None:
+        self.sample_rate = sample_rate
+        self.silence_seconds = silence_seconds
+        self.min_speech_seconds = min_speech_seconds
+        self.max_seconds = max_seconds
+        self.noise_multiplier = noise_multiplier
+        self.min_threshold = min_threshold
+
+        self._frames: List[bytes] = []
+        self._speaking = False
+        self._silence_blocks = 0
+        self._noise_floor = min_threshold
+        self._block_seconds = 0.0
+
+    def _chunks_per_second(self) -> float:
+        return self.sample_rate / _BLOCK
+
+    def _silence_blocks_needed(self) -> int:
+        return max(1, int(self.silence_seconds * self._chunks_per_second()))
+
+    def _threshold(self) -> float:
+        return max(self.min_threshold, self._noise_floor * self.noise_multiplier)
+
+    @property
+    def threshold(self) -> float:
+        """The energy threshold currently used to detect speech."""
+        return self._threshold()
+
+    def feed(self, frame: bytes) -> Optional[bytes]:
+        """Feed one block of audio; return a WAV utterance when it ends."""
+        amplitude = _rms(frame)
+        if amplitude < self._noise_floor:
+            # Track the quiet floor, but never below the absolute minimum.
+            self._noise_floor = max(self.min_threshold, amplitude)
+
+        threshold = self._threshold()
+        if amplitude > threshold:
+            self._speaking = True
+            self._silence_blocks = 0
+            self._frames.append(frame)
+        elif self._speaking:
+            self._silence_blocks += 1
+            self._frames.append(frame)
+            if self._silence_blocks >= self._silence_blocks_needed():
+                return self._finish()
+        else:
+            return None
+
+        # Safety valve: never let an utterance grow without bound.
+        max_blocks = int(self.max_seconds * self._chunks_per_second())
+        if len(self._frames) >= max_blocks:
+            return self._finish()
+        return None
+
+    def _finish(self) -> Optional[bytes]:
+        frames = self._frames
+        self._frames = []
+        self._speaking = False
+        self._silence_blocks = 0
+        if not frames:
+            return None
+        min_blocks = max(1, int(self.min_speech_seconds * self._chunks_per_second()))
+        # Drop the trailing silence blocks: only the speech itself matters.
+        kept = len(frames)
+        while (
+            kept > 0
+            and kept > min_blocks
+            and _rms(frames[kept - 1]) <= self._threshold()
+        ):
+            kept -= 1
+        frames = frames[:kept]
+        if len(frames) < min_blocks:
+            return None
+        return frames_to_wav(frames, self.sample_rate)
+
+
+@dataclass
+class WakeConfig:
+    """Tunables of the wake word daemon."""
+
+    wake_token: str = "jarvis"
+    silence_seconds: float = 1.3
+    listen_timeout_seconds: float = 300.0  # 5 minutes of silence aborts
+    agent_timeout_seconds: float = 300.0
+    execute: bool = True
+    speak: bool = True
+    energy_multiplier: float = 3.0
+    energy_threshold: float = 300.0
+    language: str = ""
+
+
+class WakeWordDaemon:
+    """Listen for « OK Jarvis », capture a command, run the agent, speak back."""
+
+    def __init__(
+        self,
+        config: Optional[WakeConfig] = None,
+        *,
+        on_event: Optional[Callable[[WakeEvent], None]] = None,
+    ) -> None:
+        self.config = config or WakeConfig()
+        self._on_event = on_event
+        self._stop = threading.Event()
+        self._utterances: "queue.Queue[bytes]" = queue.Queue()
+        self._state = WakeState.IDLE
+        self._command: List[str] = []
+        self._last_voice_activity = 0.0
+        self._stt: object | None = None
+        self._tts: object | None = None
+        self._tts_kwargs: dict = {}
+
+    # -- public API --------------------------------------------------------
+
+    @property
+    def state(self) -> WakeState:
+        """Current lifecycle state."""
+        return self._state
+
+    def stop(self) -> None:
+        """Ask the daemon to leave its loop."""
+        self._stop.set()
+
+    def run(self) -> None:
+        """Run the daemon until :meth:`stop` is called."""
+        self._prepare_backends()
+        reader = threading.Thread(
+            target=self._reader_loop, name="wake-reader", daemon=True
+        )
+        reader.start()
+        self._handle_loop()
+
+    # -- backends ----------------------------------------------------------
+
+    def _prepare_backends(self) -> None:
+        from openjarvis.core.config import load_config
+        from openjarvis.speech._discovery import get_speech_backend
+
+        config = load_config()
+        self._stt = get_speech_backend(config)
+        if self._stt is None:
+            raise RuntimeError(
+                "No speech-to-text backend available. "
+                "Install the voice dependencies with: uv sync --extra desktop"
+            )
+        if not self.config.execute and not self.config.speak:
+            return
+
+        from openjarvis.speech._tts_discovery import get_tts_backend, voice_preferences
+
+        preferred, voice_id, speed = voice_preferences(config)
+        self._tts = get_tts_backend(preferred)
+        if self._tts is not None:
+            kwargs: dict = {"speed": speed, "output_format": "wav"}
+            active = getattr(self._tts, "backend_id", "")
+            if voice_id and active == preferred:
+                kwargs["voice_id"] = voice_id
+            self._tts_kwargs = kwargs
+
+    def _transcribe(self, audio: bytes) -> str:
+        if self._stt is None:
+            return ""
+        result = self._stt.transcribe(
+            audio,
+            format="wav",
+            language=self.config.language or None,
+            hotwords=self.config.wake_token,
+        )
+        return (result.text or "").strip()
+
+    # -- microphone --------------------------------------------------------
+
+    def _reader_loop(self) -> None:
+        """Read the microphone and push utterances onto the queue."""
+        try:
+            import sounddevice as sd
+        except ImportError as exc:  # pragma: no cover — dependency guard
+            self._emit(WakeEvent("error", detail=f"sounddevice missing: {exc}"))
+            return
+
+        segmenter = UtteranceSegmenter(
+            silence_seconds=self.config.silence_seconds,
+            noise_multiplier=self.config.energy_multiplier,
+            min_threshold=self.config.energy_threshold,
+        )
+        try:
+            with sd.RawInputStream(
+                samplerate=_SAMPLE_RATE,
+                channels=_CHANNELS,
+                dtype="int16",
+                blocksize=_BLOCK,
+            ) as stream:
+                while not self._stop.is_set():
+                    raw, _ = stream.read(_BLOCK)
+                    frame = bytes(raw)
+                    if _rms(frame) > segmenter.threshold:
+                        self._last_voice_activity = time.monotonic()
+                    utterance = segmenter.feed(frame)
+                    if utterance:
+                        self._utterances.put(utterance)
+        except Exception as exc:  # noqa: BLE001 — a dead mic must be reported
+            logger.exception("Microphone capture failed")
+            self._emit(WakeEvent("error", detail=f"Microphone: {exc}"))
+
+    # -- main loop ---------------------------------------------------------
+
+    def _handle_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                utterance = self._utterances.get(timeout=0.5)
+            except queue.Empty:
+                self._check_timeout()
+                continue
+
+            try:
+                text = self._transcribe(utterance)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Transcription failed")
+                self._emit(WakeEvent("error", detail=f"Transcription: {exc}"))
+                continue
+
+            if not text:
+                continue
+            logger.info("heard: %s", text)
+            self._handle_text(text)
+
+    def _handle_text(self, text: str) -> None:
+        if self._state is WakeState.IDLE:
+            if is_wake_phrase(text, self.config.wake_token):
+                self._state = WakeState.LISTENING
+                self._command = []
+                self._last_voice_activity = time.monotonic()
+                self._emit(WakeEvent("wake", text=text))
+                self._speak("Je vous écoute.")
+            return
+
+        if self._state is WakeState.LISTENING:
+            if is_stop_phrase(text, self.config.wake_token):
+                command = " ".join(self._command).strip()
+                self._command = []
+                self._state = WakeState.IDLE
+                self._emit(WakeEvent("command", text=command))
+                if command:
+                    self._execute(command)
+                else:
+                    self._speak("Je n'ai rien entendu.")
+                return
+
+            self._command.append(text)
+            self._last_voice_activity = time.monotonic()
+
+    def _check_timeout(self) -> None:
+        if self._state is not WakeState.LISTENING:
+            return
+        idle_for = time.monotonic() - self._last_voice_activity
+        if idle_for < self.config.listen_timeout_seconds:
+            return
+        self._state = WakeState.IDLE
+        self._command = []
+        self._emit(WakeEvent("timeout", detail=f"{int(idle_for)}s sans parole"))
+        self._speak("Écoute terminée.")
+
+    # -- execution ---------------------------------------------------------
+
+    def _execute(self, command: str) -> None:
+        """Run the agent on *command* and speak the answer."""
+        if not self.config.execute:
+            self._emit(WakeEvent("answer", text="(exécution désactivée)"))
+            return
+
+        self._state = WakeState.THINKING
+        try:
+            answer = self._run_agent(command)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Agent execution failed")
+            self._emit(WakeEvent("error", detail=str(exc)))
+            self._speak("Désolé, la commande a échoué.")
+            self._state = WakeState.IDLE
+            return
+
+        self._state = WakeState.IDLE
+        self._emit(WakeEvent("answer", text=answer))
+        if answer:
+            self._speak(answer)
+
+    def _run_agent(self, command: str) -> str:
+        """Run ``jarvis ask --json`` on *command* and return the answer."""
+        argv = [sys.executable, "-m", "openjarvis.cli", "ask", "--json", command]
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=self.config.agent_timeout_seconds,
+            cwd=self._workspace(),
+        )
+        if completed.returncode != 0:
+            tail = (completed.stderr or "").strip().splitlines()
+            raise RuntimeError(tail[-1] if tail else "agent exited with an error")
+        return self._parse_answer(completed.stdout or "")
+
+    @staticmethod
+    def _workspace() -> str:
+        """The project root the agent must run in.
+
+        The tools resolve their paths relative to the working directory, so
+        the daemon must not inherit an arbitrary one.
+        """
+        import pathlib
+
+        try:
+            import openjarvis
+
+            root = pathlib.Path(openjarvis.__file__).resolve().parent.parent.parent
+            if (root / "pyproject.toml").exists():
+                return str(root)
+        except Exception:  # noqa: BLE001
+            pass
+        return os.getcwd()
+
+    @staticmethod
+    def _parse_answer(stdout: str) -> str:
+        """Extract the answer from the CLI's JSON output."""
+        text = stdout.strip()
+        if not text:
+            return ""
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            start = text.find("{")
+            if start < 0:
+                return text
+            try:
+                data = json.loads(text[start:])
+            except json.JSONDecodeError:
+                return text
+        if isinstance(data, dict):
+            for key in ("content", "answer", "response", "text"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        return text
+
+    # -- output ------------------------------------------------------------
+
+    def _speak(self, text: str) -> None:
+        if not self.config.speak or not text.strip():
+            return
+        if self._tts is None:
+            return
+        try:
+            result = self._tts.synthesize(text, **self._tts_kwargs)
+            from openjarvis.speech.voice_io import play_wav
+
+            play_wav(result.audio, sample_rate=result.sample_rate)
+        except Exception:  # noqa: BLE001 — audio is best effort
+            logger.exception("Could not speak: %s", text[:80])
+
+    def _emit(self, event: WakeEvent) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event)
+            except Exception:  # noqa: BLE001
+                logger.debug("Wake event handler failed", exc_info=True)
+
+
+__all__ = [
+    "WakeConfig",
+    "WakeEvent",
+    "WakeState",
+    "WakeWordDaemon",
+    "UtteranceSegmenter",
+    "frames_to_wav",
+    "is_stop_phrase",
+    "is_wake_phrase",
+    "normalize_speech",
+    "strip_fillers",
+]

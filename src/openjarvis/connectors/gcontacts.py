@@ -76,6 +76,33 @@ def _gcontacts_api_list(
     return resp.json()
 
 
+def _gcontacts_api_get(token: str, resource_name: str) -> Dict[str, Any]:
+    """Fetch a single contact by People API resource name.
+
+    Parameters
+    ----------
+    token:
+        OAuth access token.
+    resource_name:
+        The contact resource name (e.g. ``"people/c123"``).
+
+    Returns
+    -------
+    dict
+        Raw person resource dict.
+    """
+    if not resource_name.startswith("people/"):
+        resource_name = f"people/{resource_name}"
+    resp = httpx.get(
+        f"{_GCONTACTS_API_BASE}/{resource_name}",
+        headers={"Authorization": f"Bearer {token}"},
+        params={"personFields": "names,emailAddresses,phoneNumbers,organizations"},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------

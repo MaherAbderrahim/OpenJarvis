@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -36,6 +37,13 @@ class AgentMessageRequest(BaseModel):
 
 class SpeechSynthesizeRequest(BaseModel):
     text: str
+    voice_id: Optional[str] = None
+    speed: Optional[float] = None
+
+
+class TtsVoiceRequest(BaseModel):
+    """Voice selection persisted in ``config.toml`` under ``[speech]``."""
+
     voice_id: Optional[str] = None
     speed: Optional[float] = None
 
@@ -1126,6 +1134,49 @@ async def _resolve_tts_backend(request: Request):
     return backend
 
 
+async def _tts_backend_named(request: Request, backend_id: str):
+    """Return an instance of a *named* TTS backend, cached on the app state.
+
+    Unlike ``_resolve_tts_backend`` this never substitutes another engine:
+    a request that names a voice of a specific backend must be served by that
+    backend or fail.
+    """
+    app = request.app
+    cache = getattr(app.state, "tts_backends", None)
+    if cache is None:
+        cache = {}
+        app.state.tts_backends = cache
+    if backend_id in cache:
+        return cache[backend_id]
+
+    from openjarvis.speech._tts_discovery import get_tts_backend_exact
+
+    backend = await asyncio.to_thread(get_tts_backend_exact, backend_id)
+    if backend is not None:
+        cache[backend_id] = backend
+    return backend
+
+
+async def _voice_catalog(request: Request, *, max_age: float = 300.0):
+    """Return the unified voice catalog, cached briefly on the app state.
+
+    Building it touches the Windows voice registry and, for Edge, the
+    network — far too slow to repeat on every page refresh.
+    """
+    app = request.app
+    cached = getattr(app.state, "voice_catalog", None)
+    if cached:
+        entry = cached
+        if (time.monotonic() - entry["at"]) < max_age:
+            return entry["entries"]
+
+    from openjarvis.speech.voice_catalog import build_catalog
+
+    entries = await asyncio.to_thread(build_catalog)
+    app.state.voice_catalog = {"at": time.monotonic(), "entries": entries}
+    return entries
+
+
 def _tts_voice_and_speed(request: Request, backend) -> tuple[str, float]:
     """Resolve the voice ID and speed to use with *backend*.
 
@@ -1144,6 +1195,13 @@ def _tts_voice_and_speed(request: Request, backend) -> tuple[str, float]:
     if active and active != preferred:
         voice_id = default_voice_for(active)
     return voice_id, speed
+
+
+def _canonical_voice_id(backend_id: str, voice_id: str) -> str:
+    """Return the canonical ``backend:voice`` identifier."""
+    from openjarvis.speech.voice_catalog import canonical_id
+
+    return canonical_id(backend_id, voice_id)
 
 
 @speech_router.post("/synthesize")
@@ -1170,6 +1228,21 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
     if body.speed is not None:
         speed = body.speed
 
+    # A voice may name its own engine ("windows:Microsoft Julie"): the
+    # request must then be served by that engine, not by the configured one.
+    from openjarvis.speech.voice_catalog import split_voice_id
+
+    prefix, bare = split_voice_id(voice_id)
+    if prefix:
+        named = await _tts_backend_named(request, prefix)
+        if named is None:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Text-to-speech backend '{prefix}' is not available",
+            )
+        backend = named
+        voice_id = bare
+
     try:
         result = await asyncio.to_thread(
             backend.synthesize,
@@ -1187,6 +1260,7 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
         media_type="audio/wav",
         headers={
             "X-Voice-Id": result.voice_id or voice_id,
+            "X-Backend": getattr(backend, "backend_id", ""),
             "X-Sample-Rate": str(result.sample_rate),
         },
     )
@@ -1203,8 +1277,140 @@ async def tts_health(request: Request):
     return {
         "available": True,
         "backend": getattr(backend, "backend_id", ""),
-        "voice_id": voice_id,
+        "voice_id": _canonical_voice_id(getattr(backend, "backend_id", ""), voice_id),
         "speed": speed,
+    }
+
+
+@speech_router.get("/tts/voices")
+async def tts_voices(request: Request):
+    """List every voice available on this machine, across all backends.
+
+    Each entry carries its engine, language, gender and locality, so the
+    Console can present a real catalog instead of a flat list of IDs.
+    """
+    backend = await _resolve_tts_backend(request)
+    entries = await _voice_catalog(request)
+
+    voice_id, speed = _tts_voice_and_speed(request, backend)
+    active_backend = getattr(backend, "backend_id", "")
+    for entry in entries:
+        entry.default = entry.id == _canonical_voice_id(active_backend, voice_id)
+
+    return {
+        "available": backend is not None,
+        "backend": active_backend,
+        "voices": [entry.to_dict() for entry in entries],
+        "voice_id": _canonical_voice_id(active_backend, voice_id),
+        "speed": speed,
+        "reason": "" if backend is not None else "No TTS backend available",
+    }
+
+
+def _persist_speech_voice(voice_id: str, speed: float, backend_id: str = "") -> None:
+    """Write ``[speech] tts_backend`` / ``voice_id`` / ``voice_speed`` back to
+    ``config.toml``."""
+    import os
+    from pathlib import Path
+
+    import tomlkit
+
+    from openjarvis.core.config import DEFAULT_CONFIG_DIR
+
+    config_path = Path(
+        os.environ.get("OPENJARVIS_CONFIG", DEFAULT_CONFIG_DIR / "config.toml")
+    )
+    if config_path.exists():
+        doc = tomlkit.parse(config_path.read_text(encoding="utf-8"))
+    else:
+        doc = tomlkit.document()
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+    if "speech" not in doc:
+        doc.add("speech", tomlkit.table())
+    if backend_id:
+        doc["speech"]["tts_backend"] = backend_id
+    doc["speech"]["voice_id"] = voice_id
+    doc["speech"]["voice_speed"] = speed
+    config_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+
+
+@speech_router.put("/tts/voice")
+async def tts_set_voice(request: Request, body: TtsVoiceRequest):
+    """Select the active TTS voice and persist it in ``config.toml``.
+
+    ``voice_id`` may be a canonical ``backend:voice`` identifier, which also
+    switches the engine; a bare ID applies to the currently configured engine.
+    """
+    from openjarvis.speech.voice_catalog import split_voice_id
+
+    requested = (body.voice_id or "").strip()
+    prefix, bare = split_voice_id(requested)
+
+    entries = await _voice_catalog(request)
+    if prefix:
+        match = next((e for e in entries if e.id == requested), None)
+        if match is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Voice '{requested}' is not available. "
+                    "Refresh the catalog to see the installed voices."
+                ),
+            )
+        backend_id = match.backend
+        voice_id = match.voice_id
+    else:
+        backend = await _resolve_tts_backend(request)
+        if backend is None:
+            raise HTTPException(
+                status_code=501, detail="No text-to-speech backend available"
+            )
+        backend_id = getattr(backend, "backend_id", "")
+        voice_id = bare
+        available = {e.voice_id for e in entries if e.backend == backend_id}
+        if voice_id and voice_id not in available:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Voice '{voice_id}' is not available on this backend. "
+                    f"Available: {', '.join(sorted(available))}"
+                ),
+            )
+
+    target = await _tts_backend_named(request, backend_id)
+    if target is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Text-to-speech backend '{backend_id}' is not available",
+        )
+
+    current_voice, current_speed = _tts_voice_and_speed(request, target)
+    new_speed = float(body.speed) if body.speed is not None else float(current_speed)
+    new_speed = max(0.5, min(new_speed, 2.0))
+
+    canonical = _canonical_voice_id(backend_id, voice_id or current_voice)
+    _persist_speech_voice(canonical, new_speed, backend_id)
+
+    # Apply immediately for this process too, so the very next synthesis uses
+    # the new voice without waiting for a restart.
+    config = getattr(request.app.state, "config", None)
+    speech = getattr(config, "speech", None)
+    if speech is not None:
+        speech.tts_backend = backend_id
+        speech.voice_id = canonical
+        speech.voice_speed = new_speed
+
+    # The cached backend must follow the selection, otherwise the next
+    # synthesis would keep using the previously configured engine.
+    request.app.state.tts_backend = target
+    request.app.state.tts_resolved = True
+    request.app.state.voice_catalog = None
+
+    return {
+        "available": True,
+        "backend": backend_id,
+        "voice_id": canonical,
+        "speed": new_speed,
     }
 
 

@@ -109,6 +109,9 @@ def _gcal_api_events_list(
     *,
     page_token: Optional[str] = None,
     time_min: Optional[str] = None,
+    time_max: Optional[str] = None,
+    query: str = "",
+    max_results: int = 250,
 ) -> Dict[str, Any]:
     """Call the Calendar ``events.list`` endpoint for a single calendar.
 
@@ -123,6 +126,12 @@ def _gcal_api_events_list(
     time_min:
         Lower bound (exclusive) for an event's end time (RFC3339 timestamp).
         When omitted the API returns all events.
+    time_max:
+        Upper bound (exclusive) for an event's start time (RFC3339 timestamp).
+    query:
+        Free-text search across event title, description, and location.
+    max_results:
+        Maximum number of events per page.
 
     Returns
     -------
@@ -133,12 +142,16 @@ def _gcal_api_events_list(
     params: Dict[str, Any] = {
         "singleEvents": "true",
         "orderBy": "startTime",
-        "maxResults": 250,
+        "maxResults": max(1, min(int(max_results), 2500)),
     }
     if page_token:
         params["pageToken"] = page_token
     if time_min:
         params["timeMin"] = time_min
+    if time_max:
+        params["timeMax"] = time_max
+    if query:
+        params["q"] = query
 
     resp = httpx.get(
         f"{_GCAL_API_BASE}/calendars/{calendar_id}/events",
@@ -148,6 +161,32 @@ def _gcal_api_events_list(
     )
     resp.raise_for_status()
     return resp.json()
+
+
+def _gcal_api_event_insert(
+    token: str,
+    calendar_id: str,
+    body: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Create an event on a calendar via ``events.insert``."""
+    resp = httpx.post(
+        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events",
+        headers={"Authorization": f"Bearer {token}"},
+        json=body,
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gcal_api_event_delete(token: str, calendar_id: str, event_id: str) -> None:
+    """Delete an event from a calendar via ``events.delete``."""
+    resp = httpx.delete(
+        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events/{event_id}",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
 
 
 # ---------------------------------------------------------------------------
@@ -542,8 +581,9 @@ class GCalendarConnector(BaseConnector):
             ToolSpec(
                 name="calendar_next_meeting",
                 description=(
-                    "Find the next upcoming meeting on the user's Google Calendar. "
-                    "Returns title, start time, location, and attendees."
+                    "Find the next upcoming meetings on the user's Google Calendar. "
+                    "Returns the title, start time, location, and attendees of "
+                    "the next events."
                 ),
                 parameters={
                     "type": "object",

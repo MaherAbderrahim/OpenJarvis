@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Dict, List
 
@@ -33,6 +34,26 @@ logger = logging.getLogger(__name__)
 # into a fully-formed tool_call via the model's chat template, so we have to
 # drop it on our side before the agent executes garbage.
 _QWEN_CONTROL_TOKENS = frozenset({"/think", "/no_think"})
+
+# When the model is unloaded and reloaded, llama.cpp's CUDA runner can die
+# while initialising its context ("CUDA error: shared object initialization
+# failed", exit status 0xc0000409). The driver context is briefly poisoned:
+# the very next load succeeds. The engine therefore unloads the broken
+# runner and retries instead of surfacing the crash to the user.
+_CUDA_RUNNER_RETRY_DELAY = 5.0
+_CUDA_RUNNER_MAX_RETRIES = 2
+
+
+def _is_cuda_runner_failure(body: str) -> bool:
+    """Whether an Ollama error body describes a dead CUDA runner."""
+    lowered = (body or "").lower()
+    if "cuda" not in lowered:
+        return False
+    return (
+        "llama-server" in lowered
+        or "shared object initialization" in lowered
+        or "0xc0000409" in lowered
+    )
 
 
 def _is_control_token_only_args(raw_args: Any) -> bool:
@@ -138,6 +159,22 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         # Last stream usage — captured from Ollama's final chunk
         self._last_stream_usage: Dict[str, int] = {}
 
+    def _unload_model(self, model: str) -> None:
+        """Ask Ollama to drop *model* from memory.
+
+        A CUDA runner that died during initialisation leaves a half-initialised
+        process behind; unloading it releases the GPU context so the next load
+        starts from a clean slate.
+        """
+        try:
+            self._client.post(
+                "/api/generate",
+                json={"model": model, "keep_alive": 0, "prompt": ""},
+                timeout=30.0,
+            )
+        except Exception:  # noqa: BLE001 — unloading is best effort
+            logger.debug("Could not unload %s from Ollama", model, exc_info=True)
+
     def generate(
         self,
         messages: Sequence[Message],
@@ -189,22 +226,57 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 payload["format"] = "json"
             elif isinstance(response_format, dict):
                 payload["format"] = "json"
-        try:
+
+        def _post() -> Any:
             resp = self._client.post("/api/chat", json=payload)
             if resp.status_code == 400 and tools:
                 # Model may not support function calling -- retry without tools
                 payload.pop("tools", None)
                 resp = self._client.post("/api/chat", json=payload)
             resp.raise_for_status()
+            return resp
+
+        try:
+            resp = _post()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(
                 f"Ollama not reachable at {self._host}"
             ) from exc
         except httpx.HTTPStatusError as exc:
             body = exc.response.text[:500] if exc.response else ""
-            raise RuntimeError(
-                f"Ollama returned {exc.response.status_code}: {body}"
-            ) from exc
+            status = exc.response.status_code if exc.response else 0
+            if status != 500 or not _is_cuda_runner_failure(body):
+                raise RuntimeError(f"Ollama returned {status}: {body}") from exc
+
+            # The GPU runner died while loading. Force the broken runner out,
+            # let the driver release the context, then load it again.
+            last_error: Exception = exc
+            for attempt in range(_CUDA_RUNNER_MAX_RETRIES):
+                logger.warning(
+                    "Ollama CUDA runner failed to start (attempt %d/%d): %s",
+                    attempt + 1,
+                    _CUDA_RUNNER_MAX_RETRIES,
+                    body[:200],
+                )
+                self._unload_model(model)
+                time.sleep(_CUDA_RUNNER_RETRY_DELAY)
+                try:
+                    resp = _post()
+                    break
+                except httpx.HTTPStatusError as retry_exc:
+                    retry_status = (
+                        retry_exc.response.status_code if retry_exc.response else 0
+                    )
+                    retry_body = (
+                        retry_exc.response.text[:500] if retry_exc.response else ""
+                    )
+                    last_error = retry_exc
+                    if not _is_cuda_runner_failure(retry_body):
+                        raise RuntimeError(
+                            f"Ollama returned {retry_status}: {retry_body}"
+                        ) from retry_exc
+            else:
+                raise RuntimeError(f"Ollama returned {status}: {body}") from last_error
         data = resp.json()
         # prompt_eval_count = tokens actually evaluated (KV-cache-aware).
         # estimate_prompt_tokens = full prompt size (for cost comparison).

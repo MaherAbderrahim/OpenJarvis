@@ -108,6 +108,8 @@ def _gmail_api_list_messages(
     *,
     page_token: Optional[str] = None,
     query: str = "",
+    label_ids: Optional[List[str]] = None,
+    max_results: int = 100,
 ) -> Dict[str, Any]:
     """Call the Gmail ``messages.list`` endpoint.
 
@@ -119,6 +121,10 @@ def _gmail_api_list_messages(
         Pagination token from a previous response's ``nextPageToken``.
     query:
         Gmail search query string (e.g. ``"is:unread"``).
+    label_ids:
+        Restrict the listing to these Gmail labels (e.g. ``["INBOX"]``).
+    max_results:
+        Maximum number of message stubs to return.
 
     Returns
     -------
@@ -131,6 +137,9 @@ def _gmail_api_list_messages(
         params["pageToken"] = page_token
     if query:
         params["q"] = query
+    if label_ids:
+        params["labelIds"] = ",".join(label_ids)
+    params["maxResults"] = str(max(1, min(int(max_results), 500)))
 
     resp = _gmail_get(f"{_GMAIL_API_BASE}/messages", token, params)
     resp.raise_for_status()
@@ -167,6 +176,73 @@ def _gmail_api_modify_message(
         timeout=30.0,
     )
     resp.raise_for_status()
+
+
+def _gmail_api_profile(token: str) -> Dict[str, Any]:
+    """Fetch the authenticated account's profile (e-mail address, history id).
+
+    Parameters
+    ----------
+    token:
+        OAuth access token.
+
+    Returns
+    -------
+    dict
+        Raw API response for the profile resource.
+    """
+    resp = _gmail_get(f"{_GMAIL_API_BASE}/profile", token, {})
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gmail_api_get_thread(token: str, thread_id: str) -> Dict[str, Any]:
+    """Fetch a full Gmail thread (every message in the conversation).
+
+    Parameters
+    ----------
+    token:
+        OAuth access token.
+    thread_id:
+        Gmail thread ID string.
+
+    Returns
+    -------
+    dict
+        Raw API response for the thread resource.
+    """
+    resp = _gmail_get(
+        f"{_GMAIL_API_BASE}/threads/{thread_id}",
+        token,
+        {"format": "full"},
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gmail_api_send_message(token: str, raw_message: str) -> Dict[str, Any]:
+    """Send a raw RFC 822 message via ``messages.send``.
+
+    Parameters
+    ----------
+    token:
+        OAuth access token.
+    raw_message:
+        The full RFC 822 message, already base64url-encoded (unpadded).
+
+    Returns
+    -------
+    dict
+        Raw API response for the sent message resource.
+    """
+    resp = httpx.post(
+        f"{_GMAIL_API_BASE}/messages/send",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"raw": raw_message},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
 
 
 def _gmail_api_get_message(token: str, msg_id: str) -> Dict[str, Any]:

@@ -37,13 +37,38 @@ _VOICE_PREFIX_TO_LANG: Dict[str, str] = {
     "j": "j",  # Japanese
     "f": "f",  # French
     "i": "i",  # Italian
-    "p": "p",  # Brazilian Portuguese
     "h": "h",  # Hindi
     "e": "e",  # Spanish
+    "p": "p",  # Brazilian Portuguese
+}
+
+# Kokoro v1.0 ships its French voices under a ``p`` prefix (``pf_dora``,
+# ``pm_alex``, ``pm_santa``) even though they are French, not Portuguese.
+# The prefix table alone would send French text through the Portuguese G2P
+# and pronounce it with the wrong phonemes, so those voices are mapped
+# explicitly. Portuguese voices of the ``p`` family do not exist in v1.0.
+_FRENCH_VOICES = {
+    "pf_dora": "Dora (French)",
+    "pm_alex": "Alex (French)",
+    "pm_santa": "Santa (French)",
 }
 
 _DEFAULT_LANG_CODE = "a"
 _DEFAULT_VOICE_ID = "af_heart"
+
+# Kokoro ``lang_code`` -> language name. Used by ``voice_details`` to label
+# each voice; the codes are the ones in ``kokoro.pipeline.LANG_CODES``.
+_LANGUAGE_NAMES: Dict[str, str] = {
+    "a": "English (US)",
+    "b": "English (UK)",
+    "z": "Chinese",
+    "j": "Japanese",
+    "f": "French",
+    "i": "Italian",
+    "h": "Hindi",
+    "e": "Spanish",
+    "p": "Portuguese",
+}
 # Passed explicitly: KModel and KPipeline both print a "Defaulting repo_id"
 # warning to stdout when it is omitted, which lands mid-conversation in voice mode.
 _KOKORO_REPO_ID = "hexgrad/Kokoro-82M"
@@ -140,10 +165,13 @@ class KokoroTTSBackend(TTSBackend):
         Voice IDs follow the convention ``{lang}{gender}_{name}`` where
         ``lang`` is a single letter prefix (e.g. ``z`` for Mandarin in
         ``zf_xiaoxiao``). Falls back to American English if the prefix is
-        unknown.
+        unknown. The French voices of Kokoro v1.0 use a ``p`` prefix and are
+        therefore resolved explicitly.
         """
         if not voice_id:
             return _DEFAULT_LANG_CODE
+        if voice_id in _FRENCH_VOICES:
+            return "f"
         return _VOICE_PREFIX_TO_LANG.get(voice_id[:1], _DEFAULT_LANG_CODE)
 
     def _ensure_pipeline(self, lang_code: str) -> Any:
@@ -308,6 +336,10 @@ class KokoroTTSBackend(TTSBackend):
         # ask for and avoids voice IDs that have changed across Kokoro
         # releases.
         return [
+            # French
+            "pf_dora",
+            "pm_alex",
+            "pm_santa",
             # American English
             "af_heart",
             "af_bella",
@@ -321,6 +353,17 @@ class KokoroTTSBackend(TTSBackend):
             "bf_isabella",
             "bm_george",
             "bm_lewis",
+            # Spanish
+            "ef_dora",
+            "em_alex",
+            "em_santa",
+            # Italian
+            "if_sara",
+            "im_nicola",
+            # Japanese
+            "jf_alpha",
+            "jf_gongitsune",
+            "jm_kumo",
             # Mandarin Chinese
             "zf_xiaobei",
             "zf_xiaoni",
@@ -330,11 +373,24 @@ class KokoroTTSBackend(TTSBackend):
             "zm_yunxi",
             "zm_yunxia",
             "zm_yunyang",
-            # Japanese
-            "jf_alpha",
-            "jf_gongitsune",
-            "jm_kumo",
         ]
+
+    def voice_details(self) -> List[Dict[str, str]]:
+        """Return the curated voices with their language and gender."""
+        details: List[Dict[str, str]] = []
+        for voice_id in self.available_voices():
+            lang_code = self._lang_for_voice(voice_id)
+            language = _LANGUAGE_NAMES.get(lang_code, lang_code)
+            gender = "female" if voice_id.split("_")[0][-1] == "f" else "male"
+            details.append(
+                {
+                    "id": voice_id,
+                    "name": _FRENCH_VOICES.get(voice_id, voice_id.replace("_", " ")),
+                    "language": language,
+                    "gender": gender,
+                }
+            )
+        return details
 
     def health(self) -> bool:
         # Check the shared model, not the English pipeline: language-specific

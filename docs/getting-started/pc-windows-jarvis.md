@@ -1,0 +1,371 @@
+# Jarvis sur PC Windows : Google Workspace, voix humaines et veille « OK Jarvis »
+
+Ce guide décrit l'installation complète de ce fork sur un PC **Windows 11** :
+les outils Google Workspace (Gmail, Drive, Calendar, Tasks, Contacts), un
+catalogue de voix humaines (hommes et femmes), la veille vocale « OK Jarvis »
+et le démarrage automatique du PC.
+
+Tout fonctionne **en local** : le modèle de langage tourne sur votre GPU via
+Ollama, la reconnaissance vocale via faster-whisper, la synthèse vocale via
+les voix neurales de Windows 11 ou Kokoro.
+
+---
+
+## 1. Ce que ce fork ajoute
+
+| Fonctionnalité | Détail |
+|---|---|
+| **Outils Google Workspace** | 16 outils de lecture **et d'écriture** : Gmail, Drive, Calendar, Tasks, Contacts. L'agent envoie un mail, crée un rendez-vous, lit un fichier. |
+| **Catalogue de voix** | ~350 voix (19 françaises) : voix neurales Windows 11, Kokoro, Edge TTS, et SAPI5 en secours. Choix depuis la Console. |
+| **Veille « OK Jarvis »** | Un daemon écoute en permanence. « OK Jarvis » ouvre la dictée, un second « OK Jarvis » envoie la commande à l'agent, qui répond à voix haute. |
+| **Démarrage automatique** | L'application et la veille vocale démarrent à l'ouverture de session Windows. |
+
+---
+
+## 2. Prérequis
+
+- **Windows 11** (les voix neurales OneCore sont livrées avec Windows 11 ; sur
+  Windows 10 seul SAPI5 est disponible).
+- **[uv](https://docs.astral.sh/uv/)** — gestionnaire de paquets Python.
+- **[Ollama](https://ollama.com/)** — moteur de modèles locaux.
+- Un GPU NVIDIA (12 Go de VRAM suffisent pour un modèle 9B quantifié q8).
+
+```powershell
+winget install astral-sh.uv
+winget install Ollama.Ollama
+```
+
+---
+
+## 3. Installation
+
+```powershell
+git clone https://github.com/MaherAbderrahim/OpenJarvis.git
+cd OpenJarvis
+
+uv sync --extra desktop --extra voice --extra voice-windows --extra channel-gmail
+```
+
+| Extra | Rôle |
+|---|---|
+| `desktop` | API FastAPI + interface web + faster-whisper (micro). |
+| `voice` | Kokoro (voix neurales locales) + lecture/écriture audio. |
+| `voice-windows` | Voix neurales Windows 11 (`winsdk`). |
+| `channel-gmail` | Client Google API (nécessaire aux outils Workspace). |
+| `voice-wake` | Si vous n'utilisez pas `desktop` mais voulez la veille vocale. |
+| `voice-edge` | Facultatif : les voix Edge (cloud). |
+
+Puis démarrez le modèle local :
+
+```powershell
+ollama pull qwen3.5:9b-q8_0
+```
+
+---
+
+## 4. Brancher Google Workspace
+
+Les jetons OAuth sont stockés **hors du dépôt**, dans
+`%USERPROFILE%\.openjarvis\connectors\`. Rien de secret n'est versionné.
+
+```powershell
+jarvis connect gmail         # Gmail
+jarvis connect gdrive        # Google Drive
+jarvis connect gcalendar     # Google Calendar
+jarvis connect gcontacts     # Google Contacts
+jarvis connect google_tasks  # Google Tasks
+```
+
+Chaque connecteur a sa propre autorisation OAuth : ouvrez l'URL affichée dans
+le navigateur et acceptez l'accès. Les jetons sont stockés **hors du dépôt**,
+dans `%USERPROFILE%\.openjarvis\connectors\`. Rien de secret n'est versionné.
+
+Vérification :
+
+```powershell
+jarvis connect --list        # les connecteurs doivent indiquer « connected »
+```
+
+Une fois le jeton stocké, les 16 outils sont utilisables par l'agent.
+
+```powershell
+jarvis ask "Quels sont mes 3 derniers mails non lus ?"
+jarvis ask "Envoie un mail a moi-meme avec le sujet Test Jarvis."
+```
+
+### Les 16 outils
+
+| Domaine | Outils |
+|---|---|
+| **Gmail** | `gmail_search_emails`, `gmail_get_thread`, `gmail_list_unread`, `gmail_send_email`, `gmail_modify_email` |
+| **Drive** | `gdrive_search_files`, `gdrive_get_document`, `gdrive_list_recent` |
+| **Calendar** | `calendar_get_events_today`, `calendar_search_events`, `calendar_next_meeting`, `calendar_create_event`, `calendar_delete_event` |
+| **Tasks** | `google_tasks_list` |
+| **Contacts** | `contacts_find`, `contacts_get_info` |
+
+Les outils d'écriture sont activables/désactivables dans la section
+**Outils** de la Console. Ils exigent la capacité `NETWORK_FETCH`.
+
+> **Note de sécurité.** « Envoie un mail à moi-même » fonctionne : l'adresse
+> de l'agent est résolue automatiquement depuis le profil Gmail connecté.
+
+---
+
+## 5. Les voix
+
+### 5.1 Où les changer
+
+Dans la Console : **http://127.0.0.1:5173/console** → onglet **Voix**.
+
+![Console — onglet Voix](../../assets/console-voix.png)
+
+Vous y trouverez : recherche, filtre « Français uniquement », filtre genre, aperçu
+audio (**Écouter**) et **Appliquer**. La sélection est écrite dans
+`%USERPROFILE%\.openjarvis\config.toml` :
+
+```toml
+[speech]
+backend = "faster-whisper"
+model = "base"
+device = "cpu"
+compute_type = "int8"
+tts_backend = "windows"
+voice_id = "windows:Microsoft Julie"
+voice_speed = 1.0
+```
+
+### 5.2 Les moteurs
+
+| Moteur | Voix | Caractère | Exécution |
+|---|---|---|---|
+| `windows` | Hortense, Julie, Paul | neural | **locale** |
+| `kokoro` | Dora, Alex, Santa (+ ~30 autres langues) | neural | **locale** (modèle 82 Mo) |
+| `edge` | 318 voix, dont 13 FR (Denise, Henri, Vivienne…) | neural | **cloud** |
+| `sapi` | voices système | legacy (robotique) | locale, secours |
+
+`voice_id` porte le préfixe du moteur : `windows:Microsoft Julie`,
+`kokoro:pf_dora`, `edge:fr-FR-HenriNeural`. Un identifiant préfixé désigne
+donc **à la fois** la voix et le moteur.
+
+### 5.3 Voix françaises recommandées
+
+| Voix | Genre | Moteur | Note |
+|---|---|---|---|
+| **Microsoft Julie** | F | windows | **Par défaut** — la plus naturelle, latence 0,3 s |
+| Microsoft Paul | M | windows | Voix masculine locale |
+| Microsoft Hortense | F | windows | Voix féminine locale |
+| Dora | F | kokoro | Alternative locale, très douce |
+| Alex / Santa | M | kokoro | Alternatives masculines locales |
+| fr-FR-DeniseNeural | F | edge | Excellente, mais **cloud** |
+| fr-FR-HenriNeural | M | edge | Idem |
+
+> Les voix `edge` envoient le texte à Microsoft. Les six voix neurales
+> locales (`windows` + `kokoro`) ne quittent jamais votre machine.
+
+### 5.4 En ligne de commande
+
+```powershell
+# Lister les voix disponibles
+jarvis ask "..."        # la voix configurée est utilisée automatiquement
+```
+
+L'API expose le catalogue complet :
+
+```powershell
+curl http://127.0.0.1:8000/v1/speech/tts/voices
+```
+
+---
+
+## 6. La veille vocale « OK Jarvis »
+
+### 6.1 Lancer le daemon
+
+```powershell
+jarvis wake
+```
+
+Le daemon affiche :
+
+```
+Veille vocale active — dites « OK jarvis », puis votre commande, puis « OK jarvis ».
+```
+
+### 6.2 Le cycle
+
+```
+        « OK Jarvis »
+             │
+             ▼
+      ┌─────────────┐        « OK Jarvis »        ┌──────────────┐
+      │   VEILLE    │ ─────────────────────────▶  │   DICTÉE     │
+      │  (idle)     │                            │ (listening)  │
+      └─────────────┘                            └──────────────┘
+             ▲                                        │      │
+             │                                        │      ▼
+             │  5 min de silence                    │   l'agent
+             └────────────────────────────────────────┘   exécute
+                                                          la tâche
+                                                              │
+                                                              ▼
+                                                    réponse lue à voix haute
+```
+
+1. **« OK Jarvis »** (aussi « Hey/Salut Jarvis ») → le daemon dit « Je vous écoute ».
+2. Vous dictez votre commande.
+3. **Un second « OK Jarvis »** → la commande part vers l'agent.
+4. L'agent utilise les outils (y compris Google Workspace) et **la réponse est dite à voix haute**.
+5. **5 minutes de silence** → la commande en cours est abandonnée, le daemon se rendort.
+
+### 6.3 Options
+
+| Option | Défaut | Rôle |
+|---|---|---|
+| `--wake-word TEXT` | `jarvis` | Le mot qui réveille (« OK **jarvis** »). |
+| `--timeout FLOAT` | `300` | Secondes de silence avant abandon. |
+| `--silence FLOAT` | `1.3` | Secondes de silence qui clôturent une phrase. |
+| `--energy FLOAT` | `300` | Seuil de détection de la voix (RMS). |
+| `--language TEXT` | auto | Force la langue de transcription (`fr`). |
+| `--no-exec` | — | Transcrit sans exécuter l'agent (pour tester). |
+| `--no-speak` | — | N'annoncer pas les réponses. |
+| `--log-file PATH` | `~/.openjarvis/wake.log` | Journal du daemon. |
+
+Un fichier `~/.openjarvis/wake.pid` empêche deux daemons de tourner en
+même temps.
+
+### 6.4 Limitations connues
+
+- Le daemon **garde le micro ouvert** : le test micro de la Console peut se
+  concurrencer à lui.
+- Le mot de veille est détecté par Whisper, donc ~0,4 s de latence après la
+  fin de la phrase.
+- La détection est faite sur le texte transcrit : évitez de prononcer
+  « Jarvis » au milieu d'une autre phrase.
+
+---
+
+## 7. Démarrage automatique
+
+### 7.1 Le lanceur
+
+`start-jarvis.ps1` à la racine du dépôt démarre tout : Ollama (si absent),
+l'API, l'interface web et la veille vocale.
+
+```powershell
+.\start-jarvis.ps1              # interface + veille vocale + navigateur
+.\start-jarvis.ps1 -Startup     # mode silencieux (démarrage automatique)
+.\start-jarvis.ps1 -NoWake      # sans la veille vocale
+.\start-jarvis.ps1 -NoBrowser   # sans ouvrir le navigateur
+```
+
+### 7.2 Le raccourci « Démarrage » de Windows
+
+Créez un raccourci vers :
+
+```
+powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File "<chemin>\OpenJarvis\start-jarvis.ps1" -Startup
+```
+
+dans le dossier
+
+```
+%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\
+```
+
+À l'ouverture de session, OpenJarvis démarre en arrière-plan, la veille
+vocale s'active, et vous n'avez rien à lancer.
+
+Vous pouvez aussi déposer un raccourci **Jarvis** sur le Bureau : un
+double-clic ouvre l'application et le navigateur.
+
+---
+
+## 8. Dépannage
+
+### « CUDA error: shared object initialization failed »
+
+Le runner CUDA d'Ollama meurt au chargement sur les GPU Blackwell
+(RTX 50xx) quand le pilote est empoisonné. Le moteur détecte l'erreur,
+décharge le runner cassé, attend 5 s et **réessaie** tout seul.
+
+Si cela persiste :
+
+```powershell
+nvidia-smi -r          # réinitialise le pilote (coupe les apps GPU ouvertes)
+```
+
+> ⚠️ `nvidia-smi -r` ferme les applications qui utilisent le GPU (navigateur,
+> jeux, Discord). Relancez-les ensuite.
+
+Prévention, variables d'environnement **User** :
+
+```
+OLLAMA_FLASH_ATTENTION=0
+OLLAMA_CONTEXT_LENGTH=16384
+OLLAMA_KEEP_ALIVE=10m
+OLLAMA_MAX_LOADED_MODELS=1
+```
+
+### Le daemon ne réagit pas
+
+```powershell
+Get-Content ~\.openjarvis\wake.log -Tail 30
+```
+
+- Micro muet → baissez `--energy`.
+- Mot de veille mal reconnu → essayez `--wake-word jarvis` (défaut) ou
+  `--wake-word hey`.
+- Un autre daemon tourne déjà → le message « La veille vocale est déjà
+  active » s'affiche ; arrêtez l'autre processus ou utilisez `--force`.
+
+### La Console ne voit aucune voix
+
+```powershell
+jarvis doctor
+```
+
+Si le moteur `windows` est absent : `uv sync --extra voice-windows`.
+Si `kokoro` est absent : `uv sync --extra voice`.
+
+### « uv is required to start the API with desktop dependencies »
+
+`uv` n'est pas dans le PATH de la session. Ajoutez son dossier :
+
+```powershell
+$env:PATH = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe;$env:PATH"
+```
+
+---
+
+## 9. Commandes utiles
+
+```powershell
+jarvis gui                     # interface web (http://127.0.0.1:5173)
+jarvis ask "..."               # une question, avec outils
+jarvis wake                    # veille vocale
+jarvis connect                 # brancher Google Workspace
+jarvis doctor                  # diagnostic complet
+jarvis config                  # lire/modifier la configuration
+```
+
+Endpoints utiles :
+
+| Endpoint | Rôle |
+|---|---|
+| `GET /v1/speech/tts/voices` | Catalogue complet (353 voix). |
+| `PUT /v1/speech/tts/voice` | Choisir la voix (`{"voice_id": "…", "speed": 1.0}`). |
+| `POST /v1/speech/synthesize` | Texte → WAV (`audio/wav`). |
+| `POST /v1/speech/transcribe` | Audio → texte. |
+| `GET /v1/connectors/{id}/sync` | Resynchroniser un connecteur. |
+
+---
+
+## 10. Sécurité et vie privée
+
+- Aucun jeton, `refresh_token` ou `client_secret` n'est versionné : tout vit
+  dans `%USERPROFILE%\.openjarvis\` (hors dépôt).
+- Les outils Google sont soumis au système de capacités : ils exigent
+  `NETWORK_FETCH` et peuvent être désactivés.
+- Le modèle de langage, la transcription et les voix neurales locales ne
+  quittent jamais la machine. Seules les voix `edge` envoient le texte à
+  Microsoft.

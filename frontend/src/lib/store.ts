@@ -122,9 +122,12 @@ function loadSettings(): Settings {
     defaultAgent: '',
     temperature: 0.7,
     maxTokens: 4096,
-    speechEnabled: false,
-    voiceOutputEnabled: false,
-    voiceAutoplay: false,
+    // Voice is the primary way this install is used: the microphone button
+    // and the spoken reply are on by default, both backed by local engines
+    // (faster-whisper for input, SAPI for output).
+    speechEnabled: true,
+    voiceOutputEnabled: true,
+    voiceAutoplay: true,
     timeZone: '',
   };
   try {

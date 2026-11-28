@@ -50,6 +50,9 @@ def _gdrive_api_list_files(
     token: str,
     *,
     page_token: Optional[str] = None,
+    query: str = "",
+    page_size: int = 100,
+    order_by: str = "modifiedTime desc",
 ) -> Dict[str, Any]:
     """Call the Drive ``files.list`` endpoint.
 
@@ -59,6 +62,12 @@ def _gdrive_api_list_files(
         OAuth access token.
     page_token:
         Pagination token from a previous response's ``nextPageToken``.
+    query:
+        Optional Drive query string (e.g. ``'name contains "report"'``).
+    page_size:
+        Maximum number of files per page.
+    order_by:
+        Sort order, e.g. ``"modifiedTime desc"``.
 
     Returns
     -------
@@ -69,16 +78,30 @@ def _gdrive_api_list_files(
     _fields = "nextPageToken,files(id,name,mimeType,modifiedTime,owners,webViewLink)"
     params: Dict[str, Any] = {
         "fields": _fields,
-        "pageSize": 100,
-        "orderBy": "modifiedTime desc",
+        "pageSize": max(1, min(int(page_size), 1000)),
+        "orderBy": order_by,
     }
     if page_token:
         params["pageToken"] = page_token
+    if query:
+        params["q"] = query
 
     resp = httpx.get(
         f"{_GDRIVE_API_BASE}/files",
         headers={"Authorization": f"Bearer {token}"},
         params=params,
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gdrive_api_get_file(token: str, file_id: str) -> Dict[str, Any]:
+    """Fetch a single Drive file's metadata."""
+    resp = httpx.get(
+        f"{_GDRIVE_API_BASE}/files/{file_id}",
+        headers={"Authorization": f"Bearer {token}"},
+        params={"fields": "id,name,mimeType,modifiedTime,owners,webViewLink,size"},
         timeout=30.0,
     )
     resp.raise_for_status()

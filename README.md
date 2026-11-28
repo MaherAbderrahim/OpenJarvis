@@ -85,6 +85,31 @@ jarvis digest --fresh          # generate and play your first briefing
 
 Per-preset deep dives: [morning digest](https://open-jarvis.github.io/OpenJarvis/user-guide/morning-digest/) · [deep research](https://open-jarvis.github.io/OpenJarvis/user-guide/deep-research/) · [code assistant](https://open-jarvis.github.io/OpenJarvis/user-guide/code-assistant/) · [scheduled monitor](https://open-jarvis.github.io/OpenJarvis/user-guide/scheduled-monitor/) · [chat simple](https://open-jarvis.github.io/OpenJarvis/user-guide/chat-simple/) · or the full [quickstart guide](https://open-jarvis.github.io/OpenJarvis/getting-started/quickstart/).
 
+### French · Windows 11 : Google Workspace, voix humaines, veille « OK Jarvis »
+
+Ce fork ajoute au projet de base :
+
+- **16 outils Google Workspace** (Gmail, Drive, Calendar, Tasks, Contacts) en
+  lecture **et** en écriture — l'agent envoie un mail, crée un rendez-vous.
+- **Un catalogue de ~350 voix** (19 françaises, femmes et hommes) : voix
+  neurales Windows 11, Kokoro, Edge TTS, SAPI5 en secours. Choix depuis la
+  Console, avec aperçu audio.
+- **Une veille vocale « OK Jarvis »** : le daemon écoute en permanence, un
+  « OK Jarvis » ouvre la dictée, un second l'envoie à l'agent qui répond à
+  voix haute.
+- **Le démarrage automatique** du PC (raccourci dans le dossier *Startup*).
+
+Guide complet : **[docs/getting-started/pc-windows-jarvis.md](docs/getting-started/pc-windows-jarvis.md)**
+
+```powershell
+uv sync --extra desktop --extra voice --extra voice-windows --extra channel-gmail
+jarvis connect gmail        # OAuth Google Workspace (gdrive, gcalendar, gcontacts, google_tasks aussi)
+jarvis gui                # interface web
+jarvis wake               # veille vocale « OK Jarvis »
+.\start-jarvis.ps1        # tout démarrer + veille vocale
+```
+
+
 ### Skills
 
 Skills teach agents how to better use tools and improve their reasoning. Every skill is a tool — agents discover them from a catalog and invoke them on demand.
