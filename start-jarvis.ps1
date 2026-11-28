@@ -106,6 +106,18 @@ Write-Host 'OpenJarvis demarre : http://127.0.0.1:5173' -ForegroundColor Green
 if (-not $NoWake) {
     Write-Host 'Veille vocale active : dites "OK Jarvis", puis votre commande, puis "OK Jarvis".' -ForegroundColor Cyan
 }
+
+# 4. Rapport de demarrage : une trace ecrite sur disque de ce que le
+# demarrage automatique a reellement obtenu (services, veille vocale, voix,
+# connecteurs). Utile meme si la session interactive ne reprend pas.
+$reportScript = Join-Path $Root 'scripts\boot-report.ps1'
+if (Test-Path $reportScript) {
+    Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', `
+                      '-File', $reportScript `
+        -WindowStyle Hidden
+}
+
 if (-not $Startup) {
     Read-Host 'Appuyez sur Entree pour fermer cette fenetre'
 }

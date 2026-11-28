@@ -285,6 +285,19 @@ vocale s'active, et vous n'avez rien à lancer.
 Vous pouvez aussi déposer un raccourci **Jarvis** sur le Bureau : un
 double-clic ouvre l'application et le navigateur.
 
+### Ce que le démarrage automatique a obtenu
+
+Le lanceur écrit un rapport sur disque après chaque démarrage :
+
+```
+%USERPROFILE%\.openjarvis\boot-report.txt
+```
+
+Il indique l'état des trois services (API, interface, moteur), celui de la
+veille vocale, le catalogue de voix et les connecteurs Google. Pratique pour
+vérifier d'un coup d'œil ce qui a démarré, et pour conserver une trace même si
+la session interactive ne reprend pas.
+
 ---
 
 ## 8. Dépannage
